@@ -101,3 +101,8 @@ Appends `"audio"` to all queries. Filters: `!v.isLive && v.duration!.inMinutes <
 
 ## 👤 Owner
 GitHub: `shakeel-777` | Device: Xiaomi Android (`IB4LZ9PRLV7LMN4D`)
+
+### Recent Fixes
+- **Stream Auto-Advance:** Fixed a critical bug where stream mode wouldn't auto-advance or would replay the same song. Streams now securely lock into a global `gStreamQueue`.
+- **Liked Songs Screen:** Added a dedicated screen for all Liked Songs inside the Playlists tab, gracefully handling both local downloaded `.m4a` files and pure stream titles (`TITLE:Song`).
+- **Playlist Management:** Added Rename and Delete functionality to all custom playlists.
