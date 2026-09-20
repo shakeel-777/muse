@@ -154,6 +154,9 @@ final ValueNotifier<String?> nowPlayingPath  = ValueNotifier(null);
 List<String> gPlaylist = [];
 int gPlaylistIndex = -1;
 List<String> gRecentlyPlayed = [];
+// Stream queue: holds Video objects for online playback auto-advance
+List<dynamic> gStreamQueue = [];
+int gStreamQueueIndex = -1;
 
 // ─── Sleep Timer ──────────────────────────────────────────────────────────────
 Timer? gSleepTimer;
@@ -199,6 +202,24 @@ bool gShuffle = false;
 bool gRepeat = false;
 
 void playNext() {
+  print('==== PLAYNEXT TRIGGERED ====');
+  print('gPlaylist.isEmpty: ${gPlaylist.isEmpty}');
+  print('gStreamQueue.length: ${gStreamQueue.length}');
+  print('gStreamQueueIndex: $gStreamQueueIndex');
+  // If we're in stream mode, advance the stream queue
+  if (gPlaylist.isEmpty && gStreamQueue.isNotEmpty) {
+    if (gRepeat) {
+      playStreamGlobal(gStreamQueue[gStreamQueueIndex] as dynamic);
+      return;
+    }
+    if (gShuffle) {
+      gStreamQueueIndex = (DateTime.now().millisecondsSinceEpoch % gStreamQueue.length).toInt();
+    } else {
+      gStreamQueueIndex = (gStreamQueueIndex + 1) % gStreamQueue.length;
+    }
+    playStreamGlobal(gStreamQueue[gStreamQueueIndex] as dynamic);
+    return;
+  }
   if (gPlaylist.isEmpty) return;
   if (gRepeat) {
     playGlobal(gPlaylist[gPlaylistIndex]);
@@ -277,11 +298,21 @@ void playStreamGlobal(Video v) async {
   await gCrossfadePlayer.stop();
   await gPlayer.stop();
   await gPlayer.setVolume(1.0); // reset volume
+  // Clear local playlist so playNext() uses stream queue
+  gPlaylist = [];
+  gPlaylistIndex = -1;
 
   var name = v.title.replaceAll(RegExp(r'\(.*?\)'), '').replaceAll(RegExp(r'\[.*?\]'), '').trim();
   name = name.replaceAll(RegExp(r'official video', caseSensitive: false), '').replaceAll(RegExp(r'official audio', caseSensitive: false), '').replaceAll(RegExp(r'music video', caseSensitive: false), '').trim();
   nowPlayingTitle.value = name;
   nowPlayingPath.value = 'STREAM:${v.id.value}';
+  // If not already in the stream queue at this index, add it
+  if (gStreamQueue.isEmpty || gStreamQueueIndex < 0 ||
+      gStreamQueueIndex >= gStreamQueue.length ||
+      (gStreamQueue[gStreamQueueIndex] as dynamic).id.value != v.id.value) {
+    gStreamQueue = [v];
+    gStreamQueueIndex = 0;
+  }
   
   (audioHandler as MyAudioHandler).updateItem(MediaItem(
     id: v.id.value,
@@ -544,16 +575,8 @@ void main() async {
   
   gTts.awaitSpeakCompletion(true);
 
-  gPlayer.onPlayerComplete.listen((_) async {
-    if (gPlaylist.isNotEmpty && gPlaylistIndex + 1 < gPlaylist.length) {
-      gPlaylistIndex++;
-      final nextPath = gPlaylist[gPlaylistIndex];
-      playGlobal(nextPath);
-    } else {
-      nowPlayingTitle.value = null;
-      nowPlayingPath.value = null;
-    }
-  });
+
+
 
   runApp(const MuseApp());
 }
@@ -1301,10 +1324,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                     valueListenable: likedSongs,
                     builder: (_, liked, __) => IconButton(
                       icon: Icon(
-                        liked.contains(path ?? '') ? Icons.favorite : Icons.favorite_border,
-                        color: liked.contains(path ?? '') ? Colors.red : Colors.grey,
+                        liked.contains((path != null && path.startsWith('STREAM:')) ? 'TITLE:${nowPlayingTitle.value ?? path}' : (path ?? '')) ? Icons.favorite : Icons.favorite_border,
+                        color: liked.contains((path != null && path.startsWith('STREAM:')) ? 'TITLE:${nowPlayingTitle.value ?? path}' : (path ?? '')) ? Colors.red : Colors.grey,
                       ),
-                      onPressed: () { if (path != null) toggleLike(path); },
+                      onPressed: () {
+                          if (path == null) return;
+                          // For streamed songs, key by title (stable across sessions)
+                          final likeKey = (path.startsWith('STREAM:'))
+                              ? 'TITLE:${nowPlayingTitle.value ?? path}'
+                              : path;
+                          toggleLike(likeKey);
+                        },
                     ),
                   ),
                 ]),
@@ -1552,6 +1582,8 @@ class _RadioSheetState extends State<_RadioSheet> {
                           Navigator.pop(context);
                         } else {
                           ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Buffering stream "${v.title}"...'), backgroundColor: const Color(0xFF1DB954), duration: const Duration(seconds: 2)));
+                          gStreamQueue = List<dynamic>.from(_results);
+                          gStreamQueueIndex = i;
                           playStreamGlobal(v);
                           Navigator.pop(context);
                         }
@@ -1951,6 +1983,8 @@ class _SearchScreenState extends State<SearchScreen> {
         return ListTile(
           onTap: () {
             ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Buffering stream "${v.title}"...'), backgroundColor: const Color(0xFF1DB954), duration: const Duration(seconds: 2)));
+            gStreamQueue = List<dynamic>.from(_results);
+            gStreamQueueIndex = i;
             playStreamGlobal(v);
           },
           contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
@@ -2158,7 +2192,13 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   final filtered = _searchQuery.isEmpty
                       ? _songs
                       : _songs.where((f) => f.path.split('/').last.toLowerCase().contains(_searchQuery)).toList();
-                  return ListView.builder(
+
+
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+
+                  Expanded(child: ListView.builder(
                   itemCount: filtered.length,
                   itemBuilder: (ctx, i) {
                     final f = filtered[i];
@@ -2252,8 +2292,11 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       ),
                     ));
                   },
-                );
-                }), // end Builder
+                ), // end ListView.builder
+                ), // close Expanded
+                ], // close Column children list
+              ); // close Column
+              }), // end Builder
     );
   }
 }

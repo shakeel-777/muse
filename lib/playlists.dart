@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'dart:io';
 import 'main.dart'; // To access playGlobal
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
 class PlaylistsScreen extends StatefulWidget {
   const PlaylistsScreen({super.key});
@@ -35,6 +36,57 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
       await prefs.setStringList('playlist_$name', []); // empty list of paths
       _loadPlaylists();
     }
+  }
+
+  Future<void> _deletePlaylist(String name) async {
+    final prefs = await SharedPreferences.getInstance();
+    final keys = prefs.getStringList('playlists_keys') ?? [];
+    keys.remove(name);
+    await prefs.setStringList('playlists_keys', keys);
+    await prefs.remove('playlist_$name');
+    _loadPlaylists();
+  }
+
+  void _renamePlaylist(String oldName) {
+    String newName = oldName;
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF282828),
+        title: const Text('Rename Playlist', style: TextStyle(color: Colors.white)),
+        content: TextField(
+          autofocus: true,
+          controller: TextEditingController(text: oldName),
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+            enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Color(0xFF1DB954))),
+            focusedBorder: UnderlineInputBorder(borderSide: BorderSide(color: Color(0xFF1DB954))),
+          ),
+          onChanged: (v) => newName = v,
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel', style: TextStyle(color: Colors.grey))),
+          TextButton(
+            onPressed: () async {
+              if (newName.isNotEmpty && newName != oldName) {
+                final prefs = await SharedPreferences.getInstance();
+                final keys = prefs.getStringList('playlists_keys') ?? [];
+                if (!keys.contains(newName)) {
+                  keys[keys.indexOf(oldName)] = newName;
+                  await prefs.setStringList('playlists_keys', keys);
+                  final items = prefs.getStringList('playlist_$oldName') ?? [];
+                  await prefs.setStringList('playlist_$newName', items);
+                  await prefs.remove('playlist_$oldName');
+                  _loadPlaylists();
+                }
+              }
+              Navigator.pop(ctx);
+            },
+            child: const Text('Save', style: TextStyle(color: Color(0xFF1DB954))),
+          ),
+        ],
+      ),
+    );
   }
 
   void _showCreateDialog() {
@@ -87,12 +139,30 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
           )
         ],
       ),
-      body: _playlists.isEmpty
-          ? const Center(child: Text("No playlists yet. Tap + to create one!", style: TextStyle(color: Colors.grey)))
-          : ListView.builder(
-              itemCount: _playlists.length,
+      body: ListView.builder(
+              itemCount: _playlists.length + 1, // +1 for Liked Songs
               itemBuilder: (context, index) {
-                final p = _playlists[index];
+                if (index == 0) {
+                  return ListTile(
+                    leading: Container(
+                      width: 50, height: 50,
+                      decoration: BoxDecoration(
+                        gradient: const LinearGradient(colors: [Color(0xFF4A0E0E), Color(0xFF8B0000)]),
+                        borderRadius: BorderRadius.circular(8)
+                      ),
+                      child: const Icon(Icons.favorite, color: Colors.white),
+                    ),
+                    title: const Text('Liked Songs', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                    subtitle: ValueListenableBuilder<Set<String>>(
+                      valueListenable: likedSongs,
+                      builder: (_, liked, __) => Text('${liked.length} songs', style: const TextStyle(color: Colors.grey)),
+                    ),
+                    onTap: () {
+                      Navigator.push(context, MaterialPageRoute(builder: (_) => const LikedSongsScreen()));
+                    },
+                  );
+                }
+                final p = _playlists[index - 1];
                 return ListTile(
                   leading: Container(
                     width: 50, height: 50,
@@ -100,7 +170,18 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
                     child: const Icon(Icons.queue_music, color: Color(0xFF1DB954)),
                   ),
                   title: Text(p, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                  trailing: const Icon(Icons.chevron_right, color: Colors.grey),
+                  trailing: PopupMenuButton<String>(
+                    icon: const Icon(Icons.more_vert, color: Colors.grey),
+                    color: const Color(0xFF282828),
+                    onSelected: (val) {
+                      if (val == 'rename') _renamePlaylist(p);
+                      if (val == 'delete') _deletePlaylist(p);
+                    },
+                    itemBuilder: (ctx) => [
+                      const PopupMenuItem(value: 'rename', child: Text('Rename', style: TextStyle(color: Colors.white))),
+                      const PopupMenuItem(value: 'delete', child: Text('Delete', style: TextStyle(color: Colors.red))),
+                    ],
+                  ),
                   onTap: () {
                     Navigator.push(context, MaterialPageRoute(builder: (_) => PlaylistDetailScreen(playlistName: p)));
                   },
@@ -216,6 +297,118 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                 );
               }
             ),
+    );
+  }
+}
+
+
+class LikedSongsScreen extends StatefulWidget {
+  const LikedSongsScreen({super.key});
+  @override
+  State<LikedSongsScreen> createState() => _LikedSongsScreenState();
+}
+
+class _LikedSongsScreenState extends State<LikedSongsScreen> {
+  bool _loading = false;
+
+  void _playAll() {
+    final liked = likedSongs.value.toList();
+    if (liked.isEmpty) return;
+    
+    // Convert paths to playable format
+    gStreamQueue = [];
+    gPlaylist = [];
+    gPlaylistIndex = 0;
+    
+    // We can't synchronously build the stream queue from titles without searching YouTube.
+    // So if they are all streams, we just play the first one.
+    _playItem(liked[0]);
+  }
+
+  Future<void> _playItem(String item) async {
+    if (item.startsWith('TITLE:') || item.contains('/cache/')) {
+      setState(() => _loading = true);
+      final query = item.startsWith('TITLE:') ? item.substring(6) : item.split('/').last.replaceAll(RegExp(r'\.(m4a|mp3|webm|ogg|aac)$'), '');
+
+      try {
+        final yt = YoutubeExplode();
+        final results = await yt.search.search('$query audio');
+        if (results.isNotEmpty) {
+          gStreamQueue = List<dynamic>.from(results);
+          gStreamQueueIndex = 0;
+          playStreamGlobal(results.first);
+        }
+      } catch (_) {}
+      setState(() => _loading = false);
+    } else {
+      // Local file
+      gStreamQueue = [];
+      gStreamQueueIndex = -1;
+      gPlaylist = likedSongs.value.where((s) => !s.startsWith('TITLE:')).toList();
+      gPlaylistIndex = gPlaylist.indexOf(item);
+      if (gPlaylistIndex == -1) gPlaylistIndex = 0;
+      playGlobal(item);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: const Color(0xFF121212),
+      appBar: AppBar(
+        title: const Text('Liked Songs', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+        backgroundColor: const Color(0xFF121212),
+        elevation: 0,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.play_circle_fill, color: Color(0xFF1DB954), size: 32),
+            onPressed: _playAll,
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: ValueListenableBuilder<Set<String>>(
+        valueListenable: likedSongs,
+        builder: (context, liked, _) {
+          final items = liked.toList();
+          if (items.isEmpty) {
+            return const Center(child: Text("No liked songs yet.", style: TextStyle(color: Colors.grey)));
+          }
+          return Stack(
+            children: [
+              ListView.builder(
+                itemCount: items.length,
+                itemBuilder: (context, index) {
+                  final item = items[index];
+                  final isOldTemp = item.contains('/cache/');
+                  final isStream = item.startsWith('TITLE:') || isOldTemp;
+                  final title = item.startsWith('TITLE:') ? item.substring(6) : item.split('/').last.replaceAll(RegExp(r'\.(m4a|mp3|webm|ogg|aac)$'), '');
+                  
+                  return ListTile(
+                    leading: Container(
+                      width: 50, height: 50,
+                      decoration: BoxDecoration(color: const Color(0xFF282828), borderRadius: BorderRadius.circular(8)),
+                      child: Icon(isStream ? Icons.cloud : Icons.music_note, color: const Color(0xFF1DB954)),
+                    ),
+                    title: Text(title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                    subtitle: Text(isStream ? 'Streaming' : 'Downloaded', style: const TextStyle(color: Colors.grey, fontSize: 12)),
+                    trailing: IconButton(
+                      icon: const Icon(Icons.favorite, color: Colors.red),
+                      onPressed: () => toggleLike(item),
+                    ),
+                    onTap: () => _playItem(item),
+                  );
+                },
+              ),
+              if (_loading)
+                Container(
+                  color: Colors.black54,
+                  child: const Center(child: CircularProgressIndicator(color: Color(0xFF1DB954))),
+                )
+            ],
+          );
+        },
+      ),
     );
   }
 }
