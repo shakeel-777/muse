@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:convert';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
+import 'package:muse/main.dart' show resolveYtDlpExecutable, sanitizeSongTitle;
 
 class AudioService {
   Future<String> downloadAudio(Video video, Function(double) onProgress) async {
@@ -11,7 +12,7 @@ class AudioService {
         await dir.create(recursive: true);
       }
 
-      var cleanTitle = video.title.replaceAll(RegExp(r'[^a-zA-Z0-9 -]'), '');
+      var cleanTitle = sanitizeSongTitle(video.title, video.id.value);
       var filePath = '${dir.path}/$cleanTitle.m4a';
       var file = File(filePath);
 
@@ -26,15 +27,21 @@ class AudioService {
         await file.delete();
       }
 
+      final ytdlp = await resolveYtDlpExecutable();
+      if (ytdlp == null) {
+        return 'ERROR: yt-dlp executable not found';
+      }
+
       onProgress(0.01);
 
       var process = await Process.start(
-        '$home/yt_venv/bin/yt-dlp',
+        ytdlp,
         [
           '--newline',
           '--no-warnings',
           '-f', 'bestaudio[ext=m4a]/bestaudio',
           '-o', filePath,
+          '--',
           'https://www.youtube.com/watch?v=${video.id.value}'
         ]
       );
@@ -52,12 +59,13 @@ class AudioService {
         }
       });
 
-      await process.exitCode;
+      final exitCode = await process.exitCode;
 
-      if (await file.exists() && await file.length() > 0) {
+      if (exitCode == 0 && await file.exists() && await file.length() > 0) {
         onProgress(1.0);
         return filePath;
       } else {
+        if (await file.exists()) await file.delete();
         return 'ERROR: Download failed. Check internet connection.';
       }
     } catch (e) {

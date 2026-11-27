@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 import 'playlists.dart';
 import 'dart:async';
 import 'dart:convert';
@@ -13,13 +14,99 @@ import 'package:http/http.dart' as http;
 import 'package:palette_generator/palette_generator.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 
+// ─── Shared Helpers ───────────────────────────────────────────────────────────
+String sanitizeSongTitle(String title, String fallbackId) {
+  final clean = title.replaceAll(RegExp(r'[^a-zA-Z0-9 \-]'), '').trim();
+  return clean.isEmpty ? fallbackId : clean;
+}
+
+String coverArtPathFor(String audioPath) {
+  return audioPath.replaceAll(
+    RegExp(r'\.(m4a|mp3|webm|ogg|aac)$', caseSensitive: false),
+    '.jpg',
+  );
+}
+
+String songDisplayName(String audioPath) {
+  return audioPath.split('/').last.replaceAll(
+    RegExp(r'\.(m4a|mp3|webm|ogg|aac)$', caseSensitive: false),
+    '',
+  );
+}
+
+YoutubeApiClient _createVisionOsClient() {
+  return YoutubeApiClient({
+    'context': {
+      'client': {
+        'clientName': 'VISIONOS',
+        'clientVersion': '1.02',
+        'deviceMake': 'Apple',
+        'deviceModel': 'RealityDevice17,1',
+        'osName': 'visionOS',
+        'osVersion': '26.5.23O471',
+        'userAgent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 '
+            '(KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+        'hl': 'en',
+        'timeZone': 'UTC',
+        'utcOffsetMinutes': 0,
+      },
+    },
+  }, 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
+}
+
+Future<void> _downloadCoverArt(Video video, String audioFilePath) async {
+  final imgPath = coverArtPathFor(audioFilePath);
+  if (File(imgPath).existsSync()) return;
+  try {
+    var imgRes = await http
+        .get(Uri.parse(video.thumbnails.highResUrl))
+        .timeout(const Duration(seconds: 8));
+    if (imgRes.statusCode != 200) {
+      imgRes = await http
+          .get(Uri.parse(video.thumbnails.mediumResUrl))
+          .timeout(const Duration(seconds: 8));
+    }
+    if (imgRes.statusCode != 200) {
+      imgRes = await http
+          .get(Uri.parse(video.thumbnails.lowResUrl))
+          .timeout(const Duration(seconds: 8));
+    }
+    if (imgRes.statusCode == 200 && imgRes.bodyBytes.isNotEmpty) {
+      await File(imgPath).writeAsBytes(imgRes.bodyBytes);
+    }
+  } catch (_) {}
+}
+
+Future<String?> resolveYtDlpExecutable() async {
+  final home = Platform.environment['HOME'] ?? '/home/shakeel';
+  final candidates = [
+    '$home/.local/bin/yt-dlp',
+    '$home/tools/yt_venv/bin/yt-dlp',
+    '$home/yt_venv/bin/yt-dlp',
+    '/usr/bin/yt-dlp',
+    '/usr/local/bin/yt-dlp',
+  ];
+  for (final candidate in candidates) {
+    if (await File(candidate).exists()) return candidate;
+  }
+  try {
+    final result = await Process.run('which', ['yt-dlp']);
+    if (result.exitCode == 0) {
+      final path = result.stdout.toString().trim();
+      if (path.isNotEmpty) return path;
+    }
+  } catch (_) {}
+  return null;
+}
+
 // ─── Global audio player ──────────────────────────────────────────────────────
 final AudioPlayer gPlayer = AudioPlayer();
 final AudioPlayer gCrossfadePlayer = AudioPlayer(); // second player for crossfade
 bool gCrossfadeEnabled = true;
 bool _crossfadeActive = false;
 
-Future<void> doCrossfade(String nextPath) async {
+Future<void> doCrossfade(String nextPath, int nextIndex) async {
   if (_crossfadeActive) return;
   _crossfadeActive = true;
   try {
@@ -37,33 +124,40 @@ Future<void> doCrossfade(String nextPath) async {
       await gCrossfadePlayer.setVolume(v);
       await gPlayer.setVolume(1.0 - v);
     }
-    if (!_crossfadeActive) return; // double check
+    if (!_crossfadeActive) {
+      await gCrossfadePlayer.stop();
+      return;
+    }
     await gPlayer.stop();
     await gPlayer.setVolume(1.0);
-    
+
+    if (nextIndex >= 0 && nextIndex < gPlaylist.length) {
+      gPlaylistIndex = nextIndex;
+    }
+
     // Crossfade finished smoothly! Now update the UI and system notification.
-    final name = nextPath.split('/').last.replaceAll('.m4a', '');
+    final name = songDisplayName(nextPath);
     nowPlayingTitle.value = name;
     nowPlayingPath.value = nextPath;
-    
+
     addToRecentlyPlayed(nextPath);
-    (audioHandler as MyAudioHandler).updateItem(MediaItem(
+    final imgPath = coverArtPathFor(nextPath);
+    audioHandler?.updateItem(MediaItem(
       id: nextPath,
       album: 'Muse',
       title: name,
       artist: 'Downloaded from YouTube',
+      artUri: File(imgPath).existsSync() ? Uri.file(imgPath) : null,
     ));
-    
+
     // Swap: copy crossfade player's source to main player
     await gPlayer.play(DeviceFileSource(nextPath));
     await gCrossfadePlayer.stop();
-  } catch (e) {
-    // ignore error
-}
+  } catch (_) {}
   _crossfadeActive = false;
 }
 
-late AudioHandler audioHandler;
+MyAudioHandler? audioHandler;
 
 class MyAudioHandler extends BaseAudioHandler with SeekHandler {
   void updateItem(MediaItem item) {
@@ -110,40 +204,47 @@ class MyAudioHandler extends BaseAudioHandler with SeekHandler {
   @override
   Future<void> skipToPrevious() async => playPrev();
 
-  // ignore: override_on_non_overriding_member
-  Future<void> onPlayFromSearch(String query, [Map<String, dynamic>? extras]) async {
+  @override
+  Future<void> playFromSearch(String query, [Map<String, dynamic>? extras]) async {
     if (query.isEmpty) return;
-    
+
     // Announce to system we are searching
     mediaItem.add(MediaItem(id: 'search', title: 'Searching for $query...', album: 'Muse'));
-    
+
+    final yt = YoutubeExplode(httpClient: YoutubeHttpClient(CustomHttpClient()));
     try {
-      final yt = YoutubeExplode(httpClient: YoutubeHttpClient(CustomHttpClient()));
       final results = await yt.search.search(query);
       if (results.isEmpty) return;
-      
+
       final v = results.first;
       final musicDir = await getMusicDir();
-      final clean = v.title.replaceAll(RegExp(r'[^a-zA-Z0-9 \-]'), '').trim();
+      final clean = sanitizeSongTitle(v.title, v.id.value);
       final path = '$musicDir/$clean.m4a';
       final file = File(path);
-      
+
       if (!file.existsSync() || file.lengthSync() == 0) {
         mediaItem.add(MediaItem(id: 'dl', title: 'Downloading $query...', album: 'Muse'));
-        await downloadSong(v, (_) {});
+        final res = await downloadSong(v, (_) {});
+        if (res.startsWith('ERROR:')) {
+          mediaItem.add(MediaItem(id: 'err', title: 'Download failed', album: 'Muse'));
+          return;
+        }
       }
-      
+
       // Inject into current queue
-      if (gPlaylist.isEmpty) {
+      if (gPlaylist.isEmpty || gPlaylistIndex < 0) {
         gPlaylist.add(path);
-        gPlaylistIndex = 0;
+        gPlaylistIndex = gPlaylist.length - 1;
       } else {
-        gPlaylist.insert(gPlaylistIndex + 1, path);
-        gPlaylistIndex++;
+        final insertAt = (gPlaylistIndex + 1).clamp(0, gPlaylist.length);
+        gPlaylist.insert(insertAt, path);
+        gPlaylistIndex = insertAt;
       }
       playGlobal(path);
-    } catch (e) {
+    } catch (_) {
       mediaItem.add(MediaItem(id: 'err', title: 'Search failed', album: 'Muse'));
+    } finally {
+      yt.close();
     }
   }
 }
@@ -180,16 +281,17 @@ void startSleepTimer(int minutes) {
   });
 }
 
-String? _getNextPath() {
+int? _getNextIndex() {
   if (gPlaylist.isEmpty) return null;
-  if (gRepeat) return gPlaylist[gPlaylistIndex];
+  if (gPlaylistIndex < 0 || gPlaylistIndex >= gPlaylist.length) return 0;
+  if (gRepeat) return gPlaylistIndex;
   if (gShuffle) {
-    final idx = (gPlaylistIndex + 1 + (DateTime.now().millisecond % gPlaylist.length)) % gPlaylist.length;
-    return gPlaylist[idx];
+    if (gPlaylist.length == 1) return 0;
+    return (gPlaylistIndex + 1 + (DateTime.now().millisecond % (gPlaylist.length - 1))) % gPlaylist.length;
   }
   final nextIdx = gPlaylistIndex + 1;
   if (nextIdx >= gPlaylist.length) return null;
-  return gPlaylist[nextIdx];
+  return nextIdx;
 }
 
 void addToRecentlyPlayed(String path) {
@@ -202,42 +304,53 @@ bool gShuffle = false;
 bool gRepeat = false;
 
 void playNext() {
-  print('==== PLAYNEXT TRIGGERED ====');
-  print('gPlaylist.isEmpty: ${gPlaylist.isEmpty}');
-  print('gStreamQueue.length: ${gStreamQueue.length}');
-  print('gStreamQueueIndex: $gStreamQueueIndex');
   // If we're in stream mode, advance the stream queue
   if (gPlaylist.isEmpty && gStreamQueue.isNotEmpty) {
-    if (gRepeat) {
-      playStreamGlobal(gStreamQueue[gStreamQueueIndex] as dynamic);
-      return;
+    if (gStreamQueueIndex < 0 || gStreamQueueIndex >= gStreamQueue.length) {
+      gStreamQueueIndex = 0;
+    } else if (!gRepeat) {
+      if (gShuffle && gStreamQueue.length > 1) {
+        gStreamQueueIndex = (gStreamQueueIndex + 1 + (DateTime.now().millisecondsSinceEpoch % (gStreamQueue.length - 1))) % gStreamQueue.length;
+      } else {
+        gStreamQueueIndex = (gStreamQueueIndex + 1) % gStreamQueue.length;
+      }
     }
-    if (gShuffle) {
-      gStreamQueueIndex = (DateTime.now().millisecondsSinceEpoch % gStreamQueue.length).toInt();
-    } else {
-      gStreamQueueIndex = (gStreamQueueIndex + 1) % gStreamQueue.length;
+    final nextVideo = gStreamQueue[gStreamQueueIndex];
+    if (nextVideo is Video) {
+      playStreamGlobal(nextVideo);
     }
-    playStreamGlobal(gStreamQueue[gStreamQueueIndex] as dynamic);
     return;
   }
   if (gPlaylist.isEmpty) return;
-  if (gRepeat) {
-    playGlobal(gPlaylist[gPlaylistIndex]);
-    return;
-  }
-  if (gShuffle) {
-    gPlaylistIndex = (gPlaylistIndex + 1 + (DateTime.now().millisecondsSinceEpoch % (gPlaylist.length - 1))) % gPlaylist.length;
-  } else {
-    gPlaylistIndex = (gPlaylistIndex + 1) % gPlaylist.length;
+  if (gPlaylistIndex < 0 || gPlaylistIndex >= gPlaylist.length) {
+    gPlaylistIndex = 0;
+  } else if (!gRepeat) {
+    if (gShuffle && gPlaylist.length > 1) {
+      gPlaylistIndex = (gPlaylistIndex + 1 + (DateTime.now().millisecondsSinceEpoch % (gPlaylist.length - 1))) % gPlaylist.length;
+    } else {
+      gPlaylistIndex = (gPlaylistIndex + 1) % gPlaylist.length;
+    }
   }
   playGlobal(gPlaylist[gPlaylistIndex]);
 }
 
 void playPrev() {
+  if (gPlaylist.isEmpty && gStreamQueue.isNotEmpty) {
+    if (gStreamQueueIndex < 0 || gStreamQueueIndex >= gStreamQueue.length) {
+      gStreamQueueIndex = 0;
+    } else if (!gRepeat) {
+      gStreamQueueIndex = (gStreamQueueIndex - 1 + gStreamQueue.length) % gStreamQueue.length;
+    }
+    final prevVideo = gStreamQueue[gStreamQueueIndex];
+    if (prevVideo is Video) {
+      playStreamGlobal(prevVideo);
+    }
+    return;
+  }
   if (gPlaylist.isEmpty) return;
-  if (gShuffle) {
-    gPlaylistIndex = (gPlaylistIndex - 1 + gPlaylist.length) % gPlaylist.length;
-  } else {
+  if (gPlaylistIndex < 0 || gPlaylistIndex >= gPlaylist.length) {
+    gPlaylistIndex = 0;
+  } else if (!gRepeat) {
     gPlaylistIndex = (gPlaylistIndex - 1 + gPlaylist.length) % gPlaylist.length;
   }
   playGlobal(gPlaylist[gPlaylistIndex]);
@@ -270,18 +383,10 @@ void setupGlobalAudio() {
     if (dur == null || dur.inSeconds < 10) return;
     final remaining = dur - pos;
     if (remaining.inSeconds <= 5 && remaining.inSeconds > 0) {
-      final nextPath = _getNextPath();
-      if (nextPath != null) {
-        // Do NOT update UI here! Wait for the crossfade to finish.
-        doCrossfade(nextPath);
-        // Advance playlist index
-        if (gPlaylist.isNotEmpty) {
-          if (gShuffle) {
-            gPlaylistIndex = (gPlaylistIndex + 1 + (gPlaylist.length * 0.7).toInt()) % gPlaylist.length;
-          } else {
-            gPlaylistIndex = (gPlaylistIndex + 1) % gPlaylist.length;
-          }
-        }
+      final nextIdx = _getNextIndex();
+      if (nextIdx != null && nextIdx < gPlaylist.length) {
+        // Do NOT update UI or gPlaylistIndex here! Wait for the crossfade to finish.
+        doCrossfade(gPlaylist[nextIdx], nextIdx);
       }
     }
   });
@@ -304,6 +409,7 @@ void playStreamGlobal(Video v) async {
 
   var name = v.title.replaceAll(RegExp(r'\(.*?\)'), '').replaceAll(RegExp(r'\[.*?\]'), '').trim();
   name = name.replaceAll(RegExp(r'official video', caseSensitive: false), '').replaceAll(RegExp(r'official audio', caseSensitive: false), '').replaceAll(RegExp(r'music video', caseSensitive: false), '').trim();
+  if (name.isEmpty) name = v.title;
   nowPlayingTitle.value = name;
   nowPlayingPath.value = 'STREAM:${v.id.value}';
   // If not already in the stream queue at this index, add it
@@ -313,67 +419,62 @@ void playStreamGlobal(Video v) async {
     gStreamQueue = [v];
     gStreamQueueIndex = 0;
   }
-  
-  (audioHandler as MyAudioHandler).updateItem(MediaItem(
+
+  audioHandler?.updateItem(MediaItem(
     id: v.id.value,
     album: 'Muse (Streaming)',
     title: name,
     artist: v.author,
-    artUri: Uri.parse(v.thumbnails.highResUrl),
+    artUri: Uri.tryParse(v.thumbnails.highResUrl),
   ));
 
   // Stream by downloading to a temporary cache first (bypasses YouTube 403 blocks)
+  final yt = YoutubeExplode();
+  IOSink? fileStream;
+  File? tempFile;
   try {
-    final yt = YoutubeExplode();
-    final visionOsClient = YoutubeApiClient({
-      'context': {
-        'client': {
-          'clientName': 'VISIONOS',
-          'clientVersion': '1.02',
-          'deviceMake': 'Apple',
-          'deviceModel': 'RealityDevice17,1',
-          'osName': 'visionOS',
-          'osVersion': '26.5.23O471',
-          'userAgent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
-          'hl': 'en',
-          'timeZone': 'UTC',
-          'utcOffsetMinutes': 0,
-        },
-      },
-    }, 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
-
+    final visionOsClient = _createVisionOsClient();
     final manifest = await yt.videos.streamsClient.getManifest(v.id.value, ytClients: [visionOsClient]);
     final audioInfo = manifest.audioOnly.withHighestBitrate();
-    
+
     final tempDir = await getTemporaryDirectory();
-    final clean = v.title.replaceAll(RegExp(r'[^a-zA-Z0-9 \-]'), '').trim();
+    final clean = sanitizeSongTitle(v.title, v.id.value);
     final tempPath = '${tempDir.path}/$clean.m4a';
-    final tempFile = File(tempPath);
-    
+    tempFile = File(tempPath);
+
     // Only download if not already cached
     if (!tempFile.existsSync() || tempFile.lengthSync() == 0) {
-      var stream = yt.videos.streamsClient.get(audioInfo);
-      var fileStream = tempFile.openWrite();
-      await stream.pipe(fileStream);
+      final stream = yt.videos.streamsClient.get(audioInfo);
+      fileStream = tempFile.openWrite();
+      await for (final chunk in stream) {
+        fileStream.add(chunk);
+      }
       await fileStream.flush();
       await fileStream.close();
-      
-      // Download temp cover art
-      final imgPath = tempPath.replaceAll('.m4a', '.jpg');
-      if (!File(imgPath).existsSync()) {
-        try {
-          var imgRes = await http.get(Uri.parse(v.thumbnails.highResUrl));
-          await File(imgPath).writeAsBytes(imgRes.bodyBytes);
-        } catch (_) {}
-      }
+      fileStream = null;
+
+      await _downloadCoverArt(v, tempPath);
     }
-    
+
     // Update path so UI can load the temp image and lyrics
     nowPlayingPath.value = tempPath;
-    
+
     // Play the cached temp file
     await gPlayer.play(DeviceFileSource(tempPath));
-  } catch (_) {}
+  } catch (_) {
+    if (fileStream != null) {
+      try {
+        await fileStream.close();
+      } catch (_) {}
+    }
+    if (tempFile != null && await tempFile.exists()) {
+      try {
+        await tempFile.delete();
+      } catch (_) {}
+    }
+  } finally {
+    yt.close();
+  }
 }
 
 void playGlobal(String path) async {
@@ -383,19 +484,19 @@ void playGlobal(String path) async {
   await gPlayer.stop();
   await gPlayer.setVolume(1.0); // reset volume
 
-  final name = path.split('/').last.replaceAll('.m4a', '');
+  final name = songDisplayName(path);
   nowPlayingTitle.value = name;
   nowPlayingPath.value = path;
-  
-  final imgPath = path.replaceAll('.m4a', '.jpg');
-  final imgUri = File(imgPath).existsSync() ? 'file://$imgPath' : null;
 
-  (audioHandler as MyAudioHandler).updateItem(MediaItem(
+  final imgPath = coverArtPathFor(path);
+  final imgUri = File(imgPath).existsSync() ? Uri.file(imgPath) : null;
+
+  audioHandler?.updateItem(MediaItem(
     id: path,
     album: 'Muse',
     title: name,
     artist: 'Downloaded from YouTube',
-    artUri: imgUri != null ? Uri.parse(imgUri) : null,
+    artUri: imgUri,
   ));
 
   addToRecentlyPlayed(path);
@@ -430,7 +531,7 @@ Future<String> getMusicDir() async {
 
 Future<String> downloadSong(Video video, Function(double) onProgress) async {
   final musicDir = await getMusicDir();
-  final clean = video.title.replaceAll(RegExp(r'[^a-zA-Z0-9 \-]'), '').trim();
+  final clean = sanitizeSongTitle(video.title, video.id.value);
   final filePath = '$musicDir/$clean.m4a';
   final file = File(filePath);
 
@@ -443,48 +544,14 @@ Future<String> downloadSong(Video video, Function(double) onProgress) async {
   // Delete ghost 0-byte file
   if (await file.exists()) await file.delete();
 
+  await _downloadCoverArt(video, filePath);
+
   if (Platform.isAndroid) {
     // ── Android: stream directly via youtube_explode_dart ──
-    
-    // Download Cover Art
-    try {
-      var imgRes = await http.get(Uri.parse(video.thumbnails.highResUrl));
-      if (imgRes.statusCode != 200) {
-        imgRes = await http.get(Uri.parse(video.thumbnails.mediumResUrl));
-      }
-      if (imgRes.statusCode != 200) {
-        imgRes = await http.get(Uri.parse(video.thumbnails.lowResUrl));
-      }
-      if (imgRes.statusCode == 200) {
-        await File(filePath.replaceAll('.m4a', '.jpg')).writeAsBytes(imgRes.bodyBytes);
-      }
-    } catch (e) {
-    // ignore error
-} // Ignore if cover art fails
-
-
     IOSink? sink;
+    final yt = YoutubeExplode();
     try {
-      final yt = YoutubeExplode();
-      final visionOsClient = YoutubeApiClient({
-        'context': {
-          'client': {
-            'clientName': 'VISIONOS',
-            'clientVersion': '1.02',
-            'deviceMake': 'Apple',
-            'deviceModel': 'RealityDevice17,1',
-            'osName': 'visionOS',
-            'osVersion': '26.5.23O471',
-            'userAgent':
-                'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 '
-                '(KHTML, like Gecko) Version/26.0 Safari/605.1.15',
-            'hl': 'en',
-            'timeZone': 'UTC',
-            'utcOffsetMinutes': 0,
-          },
-        },
-      }, 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
-      
+      final visionOsClient = _createVisionOsClient();
       final manifest = await yt.videos.streamsClient.getManifest(video.id.value, ytClients: [visionOsClient]);
       final streamInfo = manifest.audioOnly.withHighestBitrate();
       final stream = yt.videos.streamsClient.get(streamInfo);
@@ -494,50 +561,64 @@ Future<String> downloadSong(Video video, Function(double) onProgress) async {
       await for (final chunk in stream) {
         sink.add(chunk);
         downloaded += chunk.length;
-        onProgress((downloaded / total).clamp(0.01, 0.99));
+        if (total > 0) {
+          onProgress((downloaded / total).clamp(0.01, 0.99));
+        }
       }
       await sink.flush();
       await sink.close();
+      sink = null;
       onProgress(1.0);
       return filePath;
     } catch (e) {
       if (sink != null) {
-        try { await sink.close(); } catch (e) {
-    // ignore error
-}
+        try {
+          await sink.close();
+        } catch (_) {}
       }
       if (await file.exists()) await file.delete();
       return 'ERROR: $e';
+    } finally {
+      yt.close();
     }
   } else {
     // ── Linux: use yt-dlp (bypasses 403) ──
-    final home = Platform.environment['HOME'] ?? '/home/shakeel';
-    final ytdlp = '$home/yt_venv/bin/yt-dlp';
+    final ytdlp = await resolveYtDlpExecutable();
+    if (ytdlp == null) {
+      return 'ERROR: yt-dlp executable not found';
+    }
     onProgress(0.01);
 
-    final proc = await Process.start(ytdlp, [
-      '--newline', '--no-warnings',
-      '-f', 'bestaudio[ext=m4a]/bestaudio',
-      '-o', filePath,
-      'https://www.youtube.com/watch?v=${video.id.value}',
-    ]);
+    try {
+      final proc = await Process.start(ytdlp, [
+        '--newline', '--no-warnings',
+        '-f', 'bestaudio[ext=m4a]/bestaudio',
+        '-o', filePath,
+        '--',
+        'https://www.youtube.com/watch?v=${video.id.value}',
+      ]);
 
-    proc.stderr.drain();
-    proc.stdout.transform(utf8.decoder).listen((line) {
-      final m = RegExp(r'\[download\]\s+(\d+\.?\d*)%').firstMatch(line);
-      if (m != null) {
-        final pct = (double.tryParse(m.group(1)!) ?? 0) / 100.0;
-        onProgress(pct.clamp(0.01, 0.99));
+      proc.stderr.drain();
+      proc.stdout.transform(utf8.decoder).listen((line) {
+        final m = RegExp(r'\[download\]\s+(\d+\.?\d*)%').firstMatch(line);
+        if (m != null) {
+          final pct = (double.tryParse(m.group(1)!) ?? 0) / 100.0;
+          onProgress(pct.clamp(0.01, 0.99));
+        }
+      });
+
+      final exitCode = await proc.exitCode;
+
+      if (exitCode == 0 && await file.exists() && await file.length() > 0) {
+        onProgress(1.0);
+        return filePath;
+      } else {
+        if (await file.exists()) await file.delete();
+        return 'ERROR: yt-dlp exited with code $exitCode';
       }
-    });
-
-    await proc.exitCode;
-
-    if (await file.exists() && await file.length() > 0) {
-      onProgress(1.0);
-      return filePath;
-    } else {
-      return 'ERROR: yt-dlp failed';
+    } catch (e) {
+      if (await file.exists()) await file.delete();
+      return 'ERROR: $e';
     }
   }
 }
@@ -546,9 +627,8 @@ Future<String> downloadSong(Video video, Function(double) onProgress) async {
 final FlutterTts gTts = FlutterTts();
 
 void main() async {
-  
   WidgetsFlutterBinding.ensureInitialized();
-  
+
   final audioContext = AudioContext(
     android: const AudioContextAndroid(
       isSpeakerphoneOn: true,
@@ -562,21 +642,24 @@ void main() async {
   setupGlobalAudio();
   loadLikedSongs();
 
-  audioHandler = await AudioService.init(
-    builder: () => MyAudioHandler(),
-    config: const AudioServiceConfig(
-      androidNotificationChannelId: 'com.example.muse.channel.audio',
-      androidNotificationChannelName: 'Muse Audio Playback',
-      androidNotificationOngoing: true,
-    ),
-  );
+  try {
+    audioHandler = await AudioService.init(
+      builder: () => MyAudioHandler(),
+      config: const AudioServiceConfig(
+        androidNotificationChannelId: 'com.example.muse.channel.audio',
+        androidNotificationChannelName: 'Muse Audio Playback',
+        androidNotificationOngoing: true,
+      ),
+    );
+  } catch (_) {
+    audioHandler = MyAudioHandler();
+  }
 
-
-  
-  gTts.awaitSpeakCompletion(true);
-
-
-
+  if (Platform.isAndroid || Platform.isIOS || Platform.isMacOS) {
+    try {
+      await gTts.awaitSpeakCompletion(true);
+    } catch (_) {}
+  }
 
   runApp(const MuseApp());
 }
@@ -620,7 +703,6 @@ class _MainShellState extends State<MainShell> {
   int _index = 0;
   int _libraryKey = 0;
 
-
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -629,7 +711,10 @@ class _MainShellState extends State<MainShell> {
         children: [
           HomeScreen(onNavigate: (i) => setState(() => _index = i)),
           const SearchScreen(),
-          LibraryScreen(key: ValueKey(_libraryKey)),
+          LibraryScreen(
+            key: ValueKey(_libraryKey),
+            onNavigate: (i) => setState(() => _index = i),
+          ),
           const PlaylistsScreen(),
         ],
       ),
@@ -681,13 +766,14 @@ class MiniPlayer extends StatefulWidget {
 
 class _MiniPlayerState extends State<MiniPlayer> {
   PlayerState _state = PlayerState.stopped;
+  StreamSubscription<PlayerState>? _stateSub;
   // Cache image existence so build() doesn't do disk IO
   String? _cachedImgPath;
   bool _cachedHasImg = false;
 
   void _refreshImgCache(String? path) {
     if (path == null) { _cachedImgPath = null; _cachedHasImg = false; return; }
-    final ip = path.replaceAll('.m4a', '.jpg');
+    final ip = coverArtPathFor(path);
     if (ip != _cachedImgPath) {
       _cachedImgPath = ip;
       _cachedHasImg = File(ip).existsSync();
@@ -697,11 +783,17 @@ class _MiniPlayerState extends State<MiniPlayer> {
   @override
   void initState() {
     super.initState();
-    gPlayer.onPlayerStateChanged.listen((s) {
+    _state = gPlayer.state;
+    _stateSub = gPlayer.onPlayerStateChanged.listen((s) {
       if (mounted) setState(() => _state = s);
     });
   }
 
+  @override
+  void dispose() {
+    _stateSub?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -801,19 +893,24 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
   Color _bgColor2 = const Color(0xFF1a1a2e);
   // Lyrics scroll debounce
   int _lastScrolledLine = -1;
+  StreamSubscription<PlayerState>? _stateSub;
+  StreamSubscription<Duration>? _posSub;
+  StreamSubscription<Duration>? _durSub;
 
   String? _lastPalettePath;
   Future<void> _extractPalette(String? path) async {
     if (path == null || path == _lastPalettePath) return;
     _lastPalettePath = path;
     if (path.startsWith('STREAM:')) {
-      if (mounted) setState(() {
-        _bgColor = const Color(0xFF1DB954);
-        _bgColor2 = const Color(0xFF1a1a2e);
-      });
+      if (mounted) {
+        setState(() {
+          _bgColor = const Color(0xFF1DB954);
+          _bgColor2 = const Color(0xFF1a1a2e);
+        });
+      }
       return;
     }
-    final imgPath = path.replaceAll('.m4a', '.jpg');
+    final imgPath = coverArtPathFor(path);
     if (!File(imgPath).existsSync()) return;
     try {
       final palette = await PaletteGenerator.fromImageProvider(
@@ -823,13 +920,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
       final c = palette.vibrantColor?.color
           ?? palette.dominantColor?.color
           ?? const Color(0xFF1DB954);
-      if (mounted) setState(() {
-        _bgColor = Color.fromARGB(255, (c.r * 255 * 0.3).round().clamp(0,255), (c.g * 255 * 0.3).round().clamp(0,255), (c.b * 255 * 0.3).round().clamp(0,255));
-        _bgColor2 = Color.fromARGB(255, (c.r * 255 * 0.15).round().clamp(0,255), (c.g * 255 * 0.15).round().clamp(0,255), (c.b * 255 * 0.15).round().clamp(0,255));
-      });
-    } catch (e) {
-    // ignore error
-}
+      if (mounted) {
+        setState(() {
+          _bgColor = Color.fromARGB(255, (c.r * 255 * 0.3).round().clamp(0, 255), (c.g * 255 * 0.3).round().clamp(0, 255), (c.b * 255 * 0.3).round().clamp(0, 255));
+          _bgColor2 = Color.fromARGB(255, (c.r * 255 * 0.15).round().clamp(0, 255), (c.g * 255 * 0.15).round().clamp(0, 255), (c.b * 255 * 0.15).round().clamp(0, 255));
+        });
+      }
+    } catch (_) {}
   }
 
   // Parse LRC format: [mm:ss.xx] text
@@ -855,13 +952,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
     final posMs = _pos.inMilliseconds;
     int idx = 0;
     for (int i = 0; i < _lrcLines.length; i++) {
-      if (_lrcLines[i].key <= posMs) idx = i;
-      else break;
+      if (_lrcLines[i].key <= posMs) {
+        idx = i;
+      } else {
+        break;
+      }
     }
     return idx;
   }
 
   Future<void> _fetchLyrics(String title) async {
+    if (!mounted) return;
     setState(() { _lyricsLoading = true; _lrcLines = []; _plainLyrics = ''; });
     try {
       String artist = '', song = title;
@@ -878,12 +979,13 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
         'https://lrclib.net/api/get?artist_name=${Uri.encodeComponent(artist)}&track_name=${Uri.encodeComponent(song)}'
       );
       final lrcRes = await http.get(lrcUri, headers: {'User-Agent': 'MuseApp/1.0'}).timeout(const Duration(seconds: 8));
+      if (!mounted) return;
 
       if (lrcRes.statusCode == 200) {
         final data = jsonDecode(lrcRes.body);
         final syncedLyrics = data['syncedLyrics']?.toString() ?? '';
         final plainLyrics = data['plainLyrics']?.toString() ?? '';
-        
+
         if (syncedLyrics.isNotEmpty) {
           final parsed = _parseLrc(syncedLyrics);
           setState(() {
@@ -897,11 +999,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
           return;
         }
       }
-      
+
       // Fallback to lyrics.ovh
       if (artist.isNotEmpty) {
-        final ovhUri = Uri.parse('https://api.lyrics.ovh/v1/\${Uri.encodeComponent(artist)}/\${Uri.encodeComponent(song)}');
+        final ovhUri = Uri.parse('https://api.lyrics.ovh/v1/${Uri.encodeComponent(artist)}/${Uri.encodeComponent(song)}');
         final ovhRes = await http.get(ovhUri).timeout(const Duration(seconds: 6));
+        if (!mounted) return;
         if (ovhRes.statusCode == 200) {
           final data = jsonDecode(ovhRes.body);
           final lyrics = data['lyrics']?.toString().trim() ?? '';
@@ -911,12 +1014,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
           }
         }
       }
-      
-      setState(() { _plainLyrics = 'Lyrics not found for this song.'; });
-    } catch (e) {
-      setState(() { _plainLyrics = 'Could not load lyrics.'; });
+
+      if (mounted) setState(() { _plainLyrics = 'Lyrics not found for this song.'; });
+    } catch (_) {
+      if (mounted) setState(() { _plainLyrics = 'Could not load lyrics.'; });
     } finally {
-      setState(() { _lyricsLoading = false; });
+      if (mounted) setState(() { _lyricsLoading = false; });
     }
   }
 
@@ -940,7 +1043,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
   void initState() {
     super.initState();
     _state = gPlayer.state;
-    
+
     // Fetch current position and duration immediately
     gPlayer.getCurrentPosition().then((p) {
       if (p != null && mounted) setState(() => _pos = p);
@@ -949,18 +1052,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
       if (d != null && mounted) setState(() => _dur = d);
     });
 
-    gPlayer.onPlayerStateChanged.listen((s) { if (mounted) setState(() => _state = s); });
+    _stateSub = gPlayer.onPlayerStateChanged.listen((s) {
+      if (mounted) setState(() => _state = s);
+    });
     // Pre-fetch lyrics
     _fetchLyrics(nowPlayingTitle.value ?? widget.title);
-    
+
     nowPlayingTitle.addListener(_onTitleChanged);
     _extractPalette(nowPlayingPath.value);
     nowPlayingPath.addListener(_onPathChanged);
-    
-    // Note: AudioPlayer listeners are global and attached to gPlayer, 
-    // ideally they should be StreamSubscriptions that get cancelled, but we'll leave them for now 
-    // since flutter audioplayers handles multiple listeners okay (though it's a small leak).
-    gPlayer.onPositionChanged.listen((p) {
+
+    _posSub = gPlayer.onPositionChanged.listen((p) {
       if (mounted && _dragValue == null) {
         setState(() => _pos = p);
         if (_lrcLines.isNotEmpty) {
@@ -972,11 +1074,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
         }
       }
     });
-    gPlayer.onDurationChanged.listen((d) { if (mounted) setState(() => _dur = d); });
+    _durSub = gPlayer.onDurationChanged.listen((d) {
+      if (mounted) setState(() => _dur = d);
+    });
   }
 
   void _onTitleChanged() {
     if (mounted && nowPlayingTitle.value != null) {
+      _lastScrolledLine = -1;
       _fetchLyrics(nowPlayingTitle.value!);
     }
   }
@@ -987,6 +1092,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
 
   @override
   void dispose() {
+    _stateSub?.cancel();
+    _posSub?.cancel();
+    _durSub?.cancel();
     nowPlayingTitle.removeListener(_onTitleChanged);
     nowPlayingPath.removeListener(_onPathChanged);
     _lyricsScroll.dispose();
@@ -999,8 +1107,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
     final s = two(d.inSeconds.remainder(60));
     return '$m:$s';
   }
-
-
 
   Future<void> _showRadioSheet(BuildContext context) async {
     // Parse artist from title
@@ -1023,7 +1129,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
 
   void _showSleepTimerDialog(BuildContext context) {
     double customMins = sleepTimerNotifier.value > 0 ? sleepTimerNotifier.value.toDouble() : 30.0;
-    
+
     showModalBottomSheet(
       context: context,
       backgroundColor: const Color(0xFF282828),
@@ -1034,12 +1140,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
           child: Column(mainAxisSize: MainAxisSize.min, children: [
             const Text('Sleep Timer', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
             const SizedBox(height: 24),
-            
+
             // Presets
             Wrap(spacing: 10, runSpacing: 10, alignment: WrapAlignment.center, children: [
               for (final mins in [5, 15, 30, 60])
                 InkWell(
-                  onTap: () { startSleepTimer(mins); Navigator.pop(context); },
+                  onTap: () { startSleepTimer(mins); Navigator.pop(ctx); },
                   child: Container(
                     padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
                     decoration: BoxDecoration(
@@ -1050,11 +1156,11 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                   ),
                 ),
             ]),
-            
+
             const SizedBox(height: 32),
             const Divider(color: Colors.white24),
             const SizedBox(height: 16),
-            
+
             // Custom Slider
             Text('Custom: ${customMins.toInt()} minutes', style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
@@ -1065,7 +1171,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
               inactiveColor: Colors.white24,
               onChanged: (v) => setSheetState(() => customMins = v),
             ),
-            
+
             ElevatedButton(
               style: ElevatedButton.styleFrom(
                 backgroundColor: const Color(0xFF1DB954),
@@ -1073,14 +1179,14 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                 minimumSize: const Size(double.infinity, 50),
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
               ),
-              onPressed: () { startSleepTimer(customMins.toInt()); Navigator.pop(context); },
+              onPressed: () { startSleepTimer(customMins.toInt()); Navigator.pop(ctx); },
               child: const Text('Set Custom Timer', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
             ),
-            
+
             if (sleepTimerNotifier.value > 0) ...[
               const SizedBox(height: 16),
               TextButton(
-                onPressed: () { startSleepTimer(0); Navigator.pop(context); },
+                onPressed: () { startSleepTimer(0); Navigator.pop(ctx); },
                 child: const Text('Cancel Active Timer', style: TextStyle(color: Colors.redAccent, fontSize: 16)),
               ),
             ],
@@ -1096,20 +1202,28 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
       backgroundColor: const Color(0xFF282828),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
       isScrollControlled: true,
-      builder: (_) => DraggableScrollableSheet(
+      builder: (sheetCtx) => DraggableScrollableSheet(
         initialChildSize: 0.6,
         minChildSize: 0.3,
         maxChildSize: 0.9,
         expand: false,
         builder: (_, ctrl) {
-          final queue = gPlaylist.skip(gPlaylistIndex + 1).toList();
+          final isStreamMode = gPlaylist.isEmpty && gStreamQueue.isNotEmpty;
+          final localQueue = isStreamMode
+              ? <String>[]
+              : gPlaylist.skip((gPlaylistIndex + 1).clamp(0, gPlaylist.length)).toList();
+          final streamQueue = isStreamMode
+              ? gStreamQueue.skip((gStreamQueueIndex + 1).clamp(0, gStreamQueue.length)).whereType<Video>().toList()
+              : <Video>[];
+          final totalCount = isStreamMode ? streamQueue.length : localQueue.length;
+
           return Column(children: [
             const SizedBox(height: 12),
             Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.grey, borderRadius: BorderRadius.circular(2))),
             const SizedBox(height: 16),
             const Text('Up Next', style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
-            if (queue.isEmpty)
+            if (totalCount == 0)
               const Padding(
                 padding: EdgeInsets.all(32),
                 child: Text('No songs in queue', style: TextStyle(color: Colors.grey)),
@@ -1118,11 +1232,35 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
               Expanded(
                 child: ListView.builder(
                   controller: ctrl,
-                  itemCount: queue.length,
+                  itemCount: totalCount,
                   itemBuilder: (_, i) {
-                    final path = queue[i];
-                    final name = path.split('/').last.replaceAll('.m4a', '');
-                    final imgPath = path.replaceAll('.m4a', '.jpg');
+                    if (isStreamMode) {
+                      final v = streamQueue[i];
+                      return ListTile(
+                        leading: Container(
+                          width: 48, height: 48,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF404040),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: const Icon(Icons.cloud, color: Color(0xFF1DB954), size: 22),
+                        ),
+                        title: Text(v.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white, fontSize: 14)),
+                        subtitle: Text(v.author, maxLines: 1, overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.grey, fontSize: 12)),
+                        trailing: const Icon(Icons.play_arrow, color: Colors.grey),
+                        onTap: () {
+                          gStreamQueueIndex = (gStreamQueueIndex + 1 + i).clamp(0, gStreamQueue.length - 1);
+                          playStreamGlobal(v);
+                          Navigator.pop(sheetCtx);
+                        },
+                      );
+                    }
+
+                    final path = localQueue[i];
+                    final name = songDisplayName(path);
+                    final imgPath = coverArtPathFor(path);
                     final hasImg = File(imgPath).existsSync();
                     return ListTile(
                       leading: Container(
@@ -1138,9 +1276,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                           style: const TextStyle(color: Colors.white, fontSize: 14)),
                       trailing: const Icon(Icons.drag_handle, color: Colors.grey),
                       onTap: () {
-                        gPlaylistIndex = gPlaylistIndex + 1 + i;
+                        gPlaylistIndex = (gPlaylistIndex + 1 + i).clamp(0, gPlaylist.length - 1);
                         playGlobal(gPlaylist[gPlaylistIndex]);
-                        Navigator.pop(context);
+                        Navigator.pop(sheetCtx);
                       },
                     );
                   },
@@ -1175,7 +1313,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
             onChanged: (v) => setState(() => _dragValue = v),
             onChangeEnd: (v) async {
               await gPlayer.seek(Duration(seconds: v.toInt()));
-              setState(() => _dragValue = null);
+              if (mounted) setState(() => _dragValue = null);
             },
           ),
         ),
@@ -1241,215 +1379,229 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
 
     return GestureDetector(
       onVerticalDragUpdate: (details) {
-        if (details.primaryDelta! > 12) {
+        if ((details.primaryDelta ?? 0) > 12) {
           Navigator.pop(context);
         }
       },
       child: Scaffold(
-      backgroundColor: _bgColor2,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent, elevation: 0,
-        leading: IconButton(
-          icon: const Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 32),
-          onPressed: () => Navigator.pop(context),
-        ),
-        title: const Text('Now Playing', style: TextStyle(color: Colors.white, fontSize: 14)),
-        centerTitle: true,
-        actions: [
-          // ─── Radio button ───────────────────────────────────────────
-          IconButton(
-            icon: const Icon(Icons.radio, color: Colors.white),
-            onPressed: () => _showRadioSheet(context),
+        backgroundColor: _bgColor2,
+        appBar: AppBar(
+          backgroundColor: Colors.transparent, elevation: 0,
+          leading: IconButton(
+            icon: const Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 32),
+            onPressed: () => Navigator.pop(context),
           ),
-          // ─── Sleep Timer button ───────────────────────────────────────
-          ValueListenableBuilder<int>(
-            valueListenable: sleepTimerNotifier,
-            builder: (_, mins, __) => TextButton.icon(
-              icon: Icon(Icons.bedtime_outlined, size: 18,
-                color: mins > 0 ? const Color(0xFF1DB954) : Colors.grey),
-              label: Text(
-                mins > 0 ? '${mins}m' : 'Sleep',
-                style: TextStyle(color: mins > 0 ? const Color(0xFF1DB954) : Colors.grey, fontSize: 12),
+          title: const Text('Now Playing', style: TextStyle(color: Colors.white, fontSize: 14)),
+          centerTitle: true,
+          actions: [
+            // ─── Radio button ───────────────────────────────────────────
+            IconButton(
+              icon: const Icon(Icons.radio, color: Colors.white),
+              onPressed: () => _showRadioSheet(context),
+            ),
+            // ─── Sleep Timer button ───────────────────────────────────────
+            ValueListenableBuilder<int>(
+              valueListenable: sleepTimerNotifier,
+              builder: (_, mins, _) => TextButton.icon(
+                icon: Icon(Icons.bedtime_outlined, size: 18,
+                  color: mins > 0 ? const Color(0xFF1DB954) : Colors.grey),
+                label: Text(
+                  mins > 0 ? '${mins}m' : 'Sleep',
+                  style: TextStyle(color: mins > 0 ? const Color(0xFF1DB954) : Colors.grey, fontSize: 12),
+                ),
+                onPressed: () => _showSleepTimerDialog(context),
               ),
-              onPressed: () => _showSleepTimerDialog(context),
+            ),
+            // ─── Up Next button ───────────────────────────────────────────
+            IconButton(
+              icon: const Icon(Icons.queue_music, color: Colors.white),
+              onPressed: () => _showUpNextSheet(context),
+            ),
+          ],
+        ),
+        // ─── Fixed controls at bottom ─────────────────────────────────────────────
+        bottomNavigationBar: ValueListenableBuilder<String?>(
+          valueListenable: nowPlayingPath,
+          builder: (_, path, _) {
+            final isStream = path != null && (path.startsWith('STREAM:') || path.contains('/tmp/') || path.contains('/cache/'));
+            return Container(
+              color: const Color(0xFF121212),
+              padding: const EdgeInsets.only(top: 8),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // Album art (small) + title row
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Row(children: [
+                      // small album art
+                      Builder(builder: (_) {
+                        final imgFile = path != null ? File(coverArtPathFor(path)) : null;
+                        final hasImg = imgFile != null && imgFile.existsSync();
+                        return Container(
+                          width: 52, height: 52,
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF282828),
+                            borderRadius: BorderRadius.circular(8),
+                            image: hasImg ? DecorationImage(image: FileImage(imgFile), fit: BoxFit.cover) : null,
+                          ),
+                          child: hasImg ? null : const Icon(Icons.music_note, color: Color(0xFF1DB954), size: 28),
+                        );
+                      }),
+                      const SizedBox(width: 12),
+                      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                        ValueListenableBuilder<String?>(
+                          valueListenable: nowPlayingTitle,
+                          builder: (_, title, _) => Text(title ?? widget.title, maxLines: 1, overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
+                        ),
+                        Text(isStream ? 'Streaming from YouTube' : 'Downloaded from YouTube', style: const TextStyle(color: Colors.grey, fontSize: 12)),
+                      ])),
+                      // Heart
+                      ValueListenableBuilder<Set<String>>(
+                        valueListenable: likedSongs,
+                        builder: (_, liked, _) {
+                          final likeKey = (path != null && (path.startsWith('STREAM:') || path.contains('/tmp/') || path.contains('/cache/')))
+                              ? 'TITLE:${nowPlayingTitle.value ?? path}'
+                              : (path ?? '');
+                          final isLiked = path != null && liked.contains(likeKey);
+                          return IconButton(
+                            icon: Icon(
+                              isLiked ? Icons.favorite : Icons.favorite_border,
+                              color: isLiked ? Colors.red : Colors.grey,
+                            ),
+                            onPressed: () {
+                              if (path == null) return;
+                              toggleLike(likeKey);
+                            },
+                          );
+                        },
+                      ),
+                    ]),
+                  ),
+                  const SizedBox(height: 4),
+                  _buildControls(isPlaying),
+                ],
+              ),
+            );
+          },
+        ),
+        // ─── Stack layout with fixed art and scrollable lyrics below ────────────
+        body: Container(
+          width: double.infinity,
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter, end: Alignment.bottomCenter,
+              colors: [_bgColor, _bgColor2, const Color(0xFF0a0a0a)],
+              stops: const [0.0, 0.4, 1.0],
             ),
           ),
-          // ─── Up Next button ───────────────────────────────────────────
-          IconButton(
-            icon: const Icon(Icons.queue_music, color: Colors.white),
-            onPressed: () => _showUpNextSheet(context),
-          ),
-        ],
-      ),
-      // ─── Fixed controls at bottom ─────────────────────────────────────────────
-      bottomNavigationBar: ValueListenableBuilder<String?>(
-        valueListenable: nowPlayingPath,
-        builder: (_, path, __) => Container(
-          color: const Color(0xFF121212),
-          padding: const EdgeInsets.only(top: 8),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              // Album art (small) + title row
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Row(children: [
-                  // small album art
-                  Builder(builder: (_) {
-                    final imgFile = path != null ? File(path.replaceAll('.m4a', '.jpg')) : null;
-                    final hasImg = imgFile != null && imgFile.existsSync();
-                    final child = Container(
-                      width: 52, height: 52,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF282828),
-                        borderRadius: BorderRadius.circular(8),
-                        image: hasImg ? DecorationImage(image: FileImage(imgFile), fit: BoxFit.cover) : null,
-                      ),
-                      child: hasImg ? null : const Icon(Icons.music_note, color: Color(0xFF1DB954), size: 28),
-                    );
-                    // Use a slightly different tag or don't hero the small one to avoid conflicts
-                    return child;
-                  }),
-                  const SizedBox(width: 12),
-                  Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+          child: SafeArea(
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final topGap = constraints.maxHeight > 500 ? 32.0 : 12.0;
+                final midGap = constraints.maxHeight > 500 ? 24.0 : 12.0;
+                final minLyricsH = math.min(110.0, constraints.maxHeight * 0.35);
+                final maxArtFromH = math.max(0.0, constraints.maxHeight - topGap - midGap - minLyricsH);
+                final availW = math.max(0.0, constraints.maxWidth - 64.0);
+                final artSize = math.min(availW, math.min(maxArtFromH, 380.0));
+
+                return Column(
+                  children: [
+                    SizedBox(height: topGap),
+                    // Big breathing album art ALWAYS visible
                     ValueListenableBuilder<String?>(
-                      valueListenable: nowPlayingTitle, 
-                      builder: (_, title, __) => Text(title ?? widget.title, maxLines: 1, overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15)),
+                      valueListenable: nowPlayingPath,
+                      builder: (_, path, _) {
+                        final imgFile = path != null ? File(coverArtPathFor(path)) : null;
+                        final hasImg = imgFile != null && imgFile.existsSync();
+                        final child = BreathingWidget(
+                          isPlaying: isPlaying,
+                          child: Container(
+                            width: artSize, height: artSize,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFF282828),
+                              borderRadius: BorderRadius.circular(16),
+                              boxShadow: isPlaying
+                                ? [BoxShadow(color: _bgColor.withValues(alpha: 0.5), blurRadius: 40, spreadRadius: 10, offset: const Offset(0, 10))]
+                                : [const BoxShadow(color: Colors.black54, blurRadius: 20, offset: Offset(0, 10))],
+                              image: hasImg ? DecorationImage(image: FileImage(imgFile), fit: BoxFit.cover) : null,
+                            ),
+                            child: hasImg ? null : Icon(Icons.music_note, size: math.min(100.0, artSize * 0.45), color: const Color(0xFF1DB954)),
+                          ),
+                        );
+                        return Center(child: Hero(tag: 'album_art_${path ?? "empty"}', child: child));
+                      }
                     ),
-                    const Text('Downloaded from YouTube', style: TextStyle(color: Colors.grey, fontSize: 12)),
-                  ])),
-                  // Heart
-                  ValueListenableBuilder<Set<String>>(
-                    valueListenable: likedSongs,
-                    builder: (_, liked, __) => IconButton(
-                      icon: Icon(
-                        liked.contains((path != null && path.startsWith('STREAM:')) ? 'TITLE:${nowPlayingTitle.value ?? path}' : (path ?? '')) ? Icons.favorite : Icons.favorite_border,
-                        color: liked.contains((path != null && path.startsWith('STREAM:')) ? 'TITLE:${nowPlayingTitle.value ?? path}' : (path ?? '')) ? Colors.red : Colors.grey,
-                      ),
-                      onPressed: () {
-                          if (path == null) return;
-                          // For streamed songs, key by title (stable across sessions)
-                          final likeKey = (path.startsWith('STREAM:'))
-                              ? 'TITLE:${nowPlayingTitle.value ?? path}'
-                              : path;
-                          toggleLike(likeKey);
-                        },
-                    ),
-                  ),
-                ]),
-              ),
-              const SizedBox(height: 4),
-              _buildControls(isPlaying),
-            ],
-          ),
-        ),
-      ),
-      // ─── Stack layout with fixed art and scrollable lyrics below ────────────
-      body: Container(
-        width: double.infinity,
-        decoration: BoxDecoration(
-          gradient: LinearGradient(
-            begin: Alignment.topCenter, end: Alignment.bottomCenter,
-            colors: [_bgColor, _bgColor2, const Color(0xFF0a0a0a)],
-            stops: const [0.0, 0.4, 1.0],
-          ),
-        ),
-        child: SafeArea(
-          child: Column(
-            children: [
-              const SizedBox(height: 40),
-              // Big breathing album art ALWAYS visible
-              ValueListenableBuilder<String?>(
-                valueListenable: nowPlayingPath,
-                builder: (_, path, __) {
-                  final imgFile = path != null ? File(path.replaceAll('.m4a', '.jpg')) : null;
-                  final hasImg = imgFile != null && imgFile.existsSync();
-                  final child = BreathingWidget(
-                    isPlaying: isPlaying,
-                    child: Container(
-                      width: screenW - 64, height: screenW - 64,
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF282828),
-                        borderRadius: BorderRadius.circular(16),
-                        boxShadow: isPlaying 
-                          ? [BoxShadow(color: (_bgColor).withValues(alpha: 0.5), blurRadius: 40, spreadRadius: 10, offset: const Offset(0, 10))]
-                          : [const BoxShadow(color: Colors.black54, blurRadius: 20, offset: Offset(0, 10))],
-                        image: hasImg ? DecorationImage(image: FileImage(imgFile), fit: BoxFit.cover) : null,
-                      ),
-                      child: hasImg ? null : const Icon(Icons.music_note, size: 100, color: Color(0xFF1DB954)),
-                    ),
-                  );
-                  return Center(child: Hero(tag: 'album_art_${path ?? "empty"}', child: child));
-                }
-              ),
-              const SizedBox(height: 32),
-              // Lyrics box underneath
-              Expanded(
-                child: Container(
-                  width: double.infinity,
-                  margin: const EdgeInsets.symmetric(horizontal: 24),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.2),
-                    borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: _lyricsLoading
-                    ? const Center(child: CircularProgressIndicator(color: Color(0xFF1DB954)))
-                    : _lrcLines.isNotEmpty
-                      // Synced karaoke lyrics (Render all to avoid GlobalKey context nulls)
-                      ? Builder(builder: (ctx) {
-                          final currentIdx = _currentLineIndex;
-                          
-                          // If we just reopened the player, trigger an immediate scroll jump
-                          if (_lastScrolledLine != currentIdx) {
-                            _lastScrolledLine = currentIdx;
-                            _scrollToCurrentLine(currentIdx);
-                          }
-                          
-                          return SingleChildScrollView(
-                            controller: _lyricsScroll,
-                            padding: EdgeInsets.only(left: 20, right: 20, top: 20, bottom: screenW * 0.3),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: List.generate(_lrcLines.length, (i) {
-                                final isActive = i == currentIdx;
-                                final isPast = i < currentIdx;
-                                return Container(
-                                  key: _lineKeys.length > i ? _lineKeys[i] : null,
-                                  padding: const EdgeInsets.symmetric(vertical: 8),
-                                  child: Text(
-                                    _lrcLines[i].value.isEmpty ? '' : _lrcLines[i].value,
-                                    style: TextStyle(
-                                      color: isActive ? Colors.white : isPast ? Colors.white24 : Colors.white54,
-                                      fontSize: isActive ? 22 : 18,
-                                      fontWeight: isActive ? FontWeight.bold : FontWeight.normal,
-                                      height: 1.35,
-                                    ),
+                    SizedBox(height: midGap),
+                    // Lyrics box underneath
+                    Expanded(
+                      child: Container(
+                        width: double.infinity,
+                        margin: const EdgeInsets.symmetric(horizontal: 24),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withValues(alpha: 0.2),
+                          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: _lyricsLoading
+                          ? const Center(child: CircularProgressIndicator(color: Color(0xFF1DB954)))
+                          : _lrcLines.isNotEmpty
+                            // Synced karaoke lyrics (Render all to avoid GlobalKey context nulls)
+                            ? Builder(builder: (ctx) {
+                                final currentIdx = _currentLineIndex;
+
+                                // If we just reopened the player, trigger an immediate scroll jump
+                                if (_lastScrolledLine != currentIdx) {
+                                  _lastScrolledLine = currentIdx;
+                                  _scrollToCurrentLine(currentIdx);
+                                }
+
+                                return SingleChildScrollView(
+                                  controller: _lyricsScroll,
+                                  padding: EdgeInsets.only(left: 20, right: 20, top: 20, bottom: math.min(screenW * 0.3, 140)),
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: List.generate(_lrcLines.length, (i) {
+                                      final isActive = i == currentIdx;
+                                      final isPast = i < currentIdx;
+                                      return Container(
+                                        key: _lineKeys.length > i ? _lineKeys[i] : null,
+                                        padding: const EdgeInsets.symmetric(vertical: 8),
+                                        child: Text(
+                                          _lrcLines[i].value.isEmpty ? '' : _lrcLines[i].value,
+                                          style: TextStyle(
+                                            color: isActive ? Colors.white : isPast ? Colors.white24 : Colors.white54,
+                                            fontSize: isActive ? 22 : 18,
+                                            fontWeight: isActive ? FontWeight.bold : FontWeight.normal,
+                                            height: 1.35,
+                                          ),
+                                        ),
+                                      );
+                                    }),
                                   ),
                                 );
-                              }),
-                            ),
-                          );
-                        })
-                      // Plain lyrics / no lyrics
-                      : SingleChildScrollView(
-                          padding: const EdgeInsets.all(20),
-                          child: _plainLyrics.isEmpty
-                            ? const Center(child: Text('No lyrics found', style: TextStyle(color: Colors.white54, fontSize: 16)))
-                            : Text(
-                                _plainLyrics,
-                                style: const TextStyle(color: Colors.white70, fontSize: 17, height: 1.9),
+                              })
+                            // Plain lyrics / no lyrics
+                            : SingleChildScrollView(
+                                padding: const EdgeInsets.all(20),
+                                child: _plainLyrics.isEmpty
+                                  ? const Center(child: Text('No lyrics found', style: TextStyle(color: Colors.white54, fontSize: 16)))
+                                  : Text(
+                                      _plainLyrics,
+                                      style: const TextStyle(color: Colors.white70, fontSize: 17, height: 1.9),
+                                    ),
                               ),
-                        ),
-                ),
-              ),
-            ],
+                      ),
+                    ),
+                  ],
+                );
+              },
+            ),
           ),
-        ),
-      ), // end gradient Container
-    ), // end GestureDetector
-    );
+        ), // end gradient Container
+      ), // end Scaffold
+    ); // end GestureDetector
   }
 }
 
@@ -1473,10 +1625,12 @@ class _RadioSheetState extends State<_RadioSheet> {
   @override
   void initState() {
     super.initState();
-    getMusicDir().then((d) => _musicDir = d);
+    getMusicDir().then((d) {
+      if (mounted) setState(() => _musicDir = d);
+    });
     _searchRadio();
   }
-  
+
   @override
   void dispose() {
     _yt.close();
@@ -1486,13 +1640,13 @@ class _RadioSheetState extends State<_RadioSheet> {
   Future<void> _searchRadio() async {
     try {
       final r = await _yt.search.search(widget.query);
-      
-      final filtered = r.where((v) => 
-        !v.isLive && 
-        v.duration != null && 
+
+      final filtered = r.where((v) =>
+        !v.isLive &&
+        v.duration != null &&
         v.duration!.inMinutes < 15
       ).take(15).toList();
-      
+
       if (mounted) setState(() { _results = filtered; _loading = false; });
     } catch (_) {
       if (mounted) setState(() => _loading = false);
@@ -1501,7 +1655,7 @@ class _RadioSheetState extends State<_RadioSheet> {
 
   String _filePath(Video v) {
     final dir = _musicDir ?? '';
-    final clean = v.title.replaceAll(RegExp(r'[^a-zA-Z0-9 \-]'), '').trim();
+    final clean = sanitizeSongTitle(v.title, v.id.value);
     return '$dir/$clean.m4a';
   }
 
@@ -1519,15 +1673,14 @@ class _RadioSheetState extends State<_RadioSheet> {
     final result = await downloadSong(v, (p) {
       if (mounted) setState(() => _prog[id] = p);
     });
+    if (!mounted) return;
     if (result.startsWith('ERROR:')) {
-      if (mounted) setState(() => _prog.remove(id));
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(result), backgroundColor: Colors.red, behavior: SnackBarBehavior.floating
-        ));
-      }
+      setState(() => _prog.remove(id));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(result), backgroundColor: Colors.red, behavior: SnackBarBehavior.floating
+      ));
     } else {
-      if (mounted) setState(() => _prog[id] = 1.0);
+      setState(() => _prog[id] = 1.0);
     }
   }
 
@@ -1545,14 +1698,14 @@ class _RadioSheetState extends State<_RadioSheet> {
           const SizedBox(height: 16),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: Text('Radio: ${widget.seedTitle}', 
-              style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold), 
+            child: Text('Radio: ${widget.seedTitle}',
+              style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.bold),
               maxLines: 1, overflow: TextOverflow.ellipsis),
           ),
           const SizedBox(height: 16),
           if (_loading) const LinearProgressIndicator(color: Color(0xFF1DB954), backgroundColor: Colors.transparent, minHeight: 2),
           Expanded(
-            child: _results.isEmpty && _loading 
+            child: _results.isEmpty && _loading
               ? const SizedBox.shrink()
               : ListView.builder(
                   controller: ctrl,
@@ -1667,7 +1820,6 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ),
           ),
-
         ),
         SliverPadding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -1683,58 +1835,69 @@ class _HomeScreenState extends State<HomeScreen> {
             const SizedBox(height: 8),
             Row(
               children: [
-                Expanded(child: _miniCard(Icons.favorite, 'Liked Songs', const Color(0xFF3b2a5c), () => widget.onNavigate(2))),
+                Expanded(child: _miniCard(Icons.favorite, 'Liked Songs', const Color(0xFF3b2a5c), () {
+                  Navigator.push(context, MaterialPageRoute(builder: (_) => const LikedSongsScreen()));
+                })),
                 const SizedBox(width: 8),
                 Expanded(child: _miniCard(Icons.queue_music, 'Playlists', const Color(0xFF1a2b1f), () => widget.onNavigate(3))),
               ],
             ),
             const SizedBox(height: 32),
             // ─── Recently Played ───────────────────────────────────────────
-            if (gRecentlyPlayed.isNotEmpty) ...[
-              const Text('Recently Played', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white)),
-              const SizedBox(height: 12),
-              SizedBox(
-                height: 130,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  itemCount: gRecentlyPlayed.take(10).length,
-                  separatorBuilder: (_, __) => const SizedBox(width: 12),
-                  itemBuilder: (ctx, i) {
-                    final path = gRecentlyPlayed[i];
-                    final name = path.split('/').last.replaceAll('.m4a', '');
-                    final imgPath = path.replaceAll('.m4a', '.jpg');
-                    final hasImg = File(imgPath).existsSync();
-                    return GestureDetector(
-                      onTap: () {
-                        gPlaylist = List.from(gRecentlyPlayed);
-                        gPlaylistIndex = i;
-                        playGlobal(path);
-                        setState(() {});
-                      },
-                      child: Column(
-                        children: [
-                          Container(
-                            width: 90, height: 90,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF282828),
-                              borderRadius: BorderRadius.circular(10),
-                              image: hasImg ? DecorationImage(image: FileImage(File(imgPath)), fit: BoxFit.cover) : null,
+            ValueListenableBuilder<String?>(
+              valueListenable: nowPlayingPath,
+              builder: (_, _, _) {
+                if (gRecentlyPlayed.isEmpty) return const SizedBox.shrink();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text('Recently Played', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: Colors.white)),
+                    const SizedBox(height: 12),
+                    SizedBox(
+                      height: 130,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: gRecentlyPlayed.take(10).length,
+                        separatorBuilder: (_, _) => const SizedBox(width: 12),
+                        itemBuilder: (ctx, i) {
+                          final path = gRecentlyPlayed[i];
+                          final name = songDisplayName(path);
+                          final imgPath = coverArtPathFor(path);
+                          final hasImg = File(imgPath).existsSync();
+                          return GestureDetector(
+                            onTap: () {
+                              gPlaylist = List.from(gRecentlyPlayed);
+                              gPlaylistIndex = i;
+                              playGlobal(path);
+                              setState(() {});
+                            },
+                            child: Column(
+                              children: [
+                                Container(
+                                  width: 90, height: 90,
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF282828),
+                                    borderRadius: BorderRadius.circular(10),
+                                    image: hasImg ? DecorationImage(image: FileImage(File(imgPath)), fit: BoxFit.cover) : null,
+                                  ),
+                                  child: hasImg ? null : const Icon(Icons.music_note, color: Color(0xFF1DB954), size: 36),
+                                ),
+                                const SizedBox(height: 6),
+                                SizedBox(
+                                  width: 90,
+                                  child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center,
+                                      style: const TextStyle(color: Colors.white, fontSize: 11)),
+                                ),
+                              ],
                             ),
-                            child: hasImg ? null : const Icon(Icons.music_note, color: Color(0xFF1DB954), size: 36),
-                          ),
-                          const SizedBox(height: 6),
-                          SizedBox(
-                            width: 90,
-                            child: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center,
-                                style: const TextStyle(color: Colors.white, fontSize: 11)),
-                          ),
-                        ],
+                          );
+                        },
                       ),
-                    );
-                  },
-                ),
-              ),
-            ],
+                    ),
+                  ],
+                );
+              },
+            ),
           ])),
         ),
       ]),
@@ -1782,18 +1945,22 @@ class _SearchScreenState extends State<SearchScreen> {
   void initState() {
     super.initState();
     _loadHistory();
-    getMusicDir().then((d) => _musicDir = d);
+    getMusicDir().then((d) {
+      if (mounted) setState(() => _musicDir = d);
+    });
   }
 
   @override
   void dispose() {
     _debounce?.cancel();
     _ctrl.dispose();
+    _yt.close();
     super.dispose();
   }
 
   Future<void> _loadHistory() async {
     final p = await SharedPreferences.getInstance();
+    if (!mounted) return;
     setState(() => _history = p.getStringList('search_history') ?? []);
   }
 
@@ -1803,7 +1970,7 @@ class _SearchScreenState extends State<SearchScreen> {
     if (_history.length > 15) _history = _history.sublist(0, 15);
     final p = await SharedPreferences.getInstance();
     await p.setStringList('search_history', _history);
-    setState(() {});
+    if (mounted) setState(() {});
   }
 
   void _onChanged(String q) {
@@ -1813,34 +1980,36 @@ class _SearchScreenState extends State<SearchScreen> {
   }
 
   Future<void> _search(String q) async {
-    if (q.trim().isEmpty) { setState(() => _results = []); return; }
-    setState(() => _loading = true);
+    if (q.trim().isEmpty) {
+      if (mounted) setState(() => _results = []);
+      return;
+    }
+    if (mounted) setState(() => _loading = true);
     try {
       // Automatically append "audio" if it's a generic search to force music results
-      final searchQuery = q.trim().toLowerCase().contains('audio') || q.trim().toLowerCase().contains('song') 
-          ? q.trim() 
+      final searchQuery = q.trim().toLowerCase().contains('audio') || q.trim().toLowerCase().contains('song')
+          ? q.trim()
           : '${q.trim()} audio';
-          
+
       final r = await _yt.search.search(searchQuery);
-      
+
       // Filter out movies (anything longer than 15 minutes) and live streams
-      final filtered = r.where((v) => 
-        !v.isLive && 
-        v.duration != null && 
+      final filtered = r.where((v) =>
+        !v.isLive &&
+        v.duration != null &&
         v.duration!.inMinutes < 15
       ).take(20).toList();
-      
+
+      if (!mounted) return;
       setState(() => _results = filtered);
       _saveHistory(q.trim());
-    } catch (e) {
-    // ignore error
-}
-    setState(() => _loading = false);
+    } catch (_) {}
+    if (mounted) setState(() => _loading = false);
   }
 
   String _filePath(Video v) {
     final dir = _musicDir ?? '';
-    final clean = v.title.replaceAll(RegExp(r'[^a-zA-Z0-9 \-]'), '').trim();
+    final clean = sanitizeSongTitle(v.title, v.id.value);
     return '$dir/$clean.m4a';
   }
 
@@ -1857,29 +2026,25 @@ class _SearchScreenState extends State<SearchScreen> {
     setState(() => _prog[id] = 0.01);
 
     final result = await downloadSong(v, (p) {
-      setState(() => _prog[id] = p);
+      if (mounted) setState(() => _prog[id] = p);
     });
 
+    if (!mounted) return;
     if (result.startsWith('ERROR:')) {
       setState(() => _prog.remove(id));
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text(result),
-          backgroundColor: Colors.red, behavior: SnackBarBehavior.floating,
-        ));
-      }
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(result),
+        backgroundColor: Colors.red, behavior: SnackBarBehavior.floating,
+      ));
     } else {
       setState(() => _prog[id] = 1.0);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-          content: Text('✅ "${v.title}" saved to Library!'),
-          backgroundColor: const Color(0xFF1DB954),
-          behavior: SnackBarBehavior.floating,
-        ));
-      }
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('✅ "${v.title}" saved to Library!'),
+        backgroundColor: const Color(0xFF1DB954),
+        behavior: SnackBarBehavior.floating,
+      ));
     }
   }
-
 
   @override
   Widget build(BuildContext context) {
@@ -1938,7 +2103,7 @@ class _SearchScreenState extends State<SearchScreen> {
             onPressed: () async {
               final p = await SharedPreferences.getInstance();
               await p.remove('search_history');
-              setState(() => _history = []);
+              if (mounted) setState(() => _history = []);
             },
             child: const Text('Clear all', style: TextStyle(color: Colors.grey)),
           ),
@@ -1955,7 +2120,7 @@ class _SearchScreenState extends State<SearchScreen> {
               _history.removeAt(i);
               final p = await SharedPreferences.getInstance();
               await p.setStringList('search_history', _history);
-              setState(() {});
+              if (mounted) setState(() {});
             },
           ),
           onTap: () { _ctrl.text = _history[i]; setState(() {}); _search(_history[i]); },
@@ -1992,7 +2157,7 @@ class _SearchScreenState extends State<SearchScreen> {
             borderRadius: BorderRadius.circular(6),
             child: Image.network(v.thumbnails.lowResUrl,
               width: 52, height: 52, fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => Container(
+              errorBuilder: (_, _, _) => Container(
                 width: 52, height: 52, color: Colors.grey[800],
                 child: const Icon(Icons.music_note, color: Colors.grey)),
             ),
@@ -2025,19 +2190,21 @@ class _SearchScreenState extends State<SearchScreen> {
 
 // ─── Library Screen ───────────────────────────────────────────────────────────
 class LibraryScreen extends StatefulWidget {
-  const LibraryScreen({super.key});
+  final Function(int)? onNavigate;
+  const LibraryScreen({super.key, this.onNavigate});
   @override
   State<LibraryScreen> createState() => _LibraryScreenState();
 }
 
 class _LibraryScreenState extends State<LibraryScreen> {
   String _searchQuery = '';
+  StreamSubscription<PlayerState>? _playerStateSub;
 
   Future<void> _addToPlaylistDialog(BuildContext context, String songPath) async {
     final prefs = await SharedPreferences.getInstance();
     final playlists = prefs.getStringList('playlists_keys') ?? [];
-    
-    if (!mounted) return;
+
+    if (!context.mounted) return;
     showModalBottomSheet(
       context: context,
       backgroundColor: const Color(0xFF282828),
@@ -2062,7 +2229,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                   songs.add(songPath);
                   await prefs.setStringList('playlist_$p', songs);
                 }
-                if (mounted) Navigator.pop(ctx);
+                if (ctx.mounted) Navigator.pop(ctx);
                 messenger.showSnackBar(SnackBar(content: Text('Added to $p', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)), backgroundColor: const Color(0xFF1DB954), duration: const Duration(seconds: 2)));
               },
             );
@@ -2080,14 +2247,21 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void initState() {
     super.initState();
+    _playerState = gPlayer.state;
     _load();
-    gPlayer.onPlayerStateChanged.listen((s) {
+    _playerStateSub = gPlayer.onPlayerStateChanged.listen((s) {
       if (mounted) setState(() => _playerState = s);
     });
   }
 
+  @override
+  void dispose() {
+    _playerStateSub?.cancel();
+    super.dispose();
+  }
+
   Future<void> _load() async {
-    setState(() => _loading = true);
+    if (mounted) setState(() => _loading = true);
     final musicDir = await getMusicDir();
     final dir = Directory(musicDir);
     final songs = <File>[];
@@ -2096,9 +2270,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
         if (e is File) {
           final ext = e.path.split('.').last.toLowerCase();
           if (['m4a', 'mp3', 'webm', 'ogg', 'aac'].contains(ext)) {
-            try { if (await e.length() > 0) songs.add(e); } catch (e) {
-    // ignore error
-}
+            try {
+              if (await e.length() > 0) songs.add(e);
+            } catch (_) {}
           }
         }
       }
@@ -2107,8 +2281,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
     // Pre-cache image existence off UI thread
     final imgCache = <String, bool>{};
     for (final f in songs) {
-      imgCache[f.path] = File(f.path.replaceAll('.m4a', '.jpg')).existsSync();
+      imgCache[f.path] = File(coverArtPathFor(f.path)).existsSync();
     }
+    if (!mounted) return;
     setState(() { _songs = songs; _imgCache = imgCache; _loading = false; });
   }
 
@@ -2128,7 +2303,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
       }
     }
   }
-
 
   @override
   Widget build(BuildContext context) {
@@ -2185,7 +2359,7 @@ class _LibraryScreenState extends State<LibraryScreen> {
                     ),
                     icon: const Icon(Icons.search),
                     label: const Text('Search Songs', style: TextStyle(fontWeight: FontWeight.bold)),
-                    onPressed: () {},
+                    onPressed: () => widget.onNavigate?.call(1),
                   ),
                 ]))
               : Builder(builder: (context) {
@@ -2193,110 +2367,105 @@ class _LibraryScreenState extends State<LibraryScreen> {
                       ? _songs
                       : _songs.where((f) => f.path.split('/').last.toLowerCase().contains(_searchQuery)).toList();
 
-
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      Expanded(child: ListView.builder(
+                        itemCount: filtered.length,
+                        itemBuilder: (ctx, i) {
+                          final f = filtered[i];
+                          final name = songDisplayName(f.path);
+                          final isCurrent = nowPlayingPath.value == f.path;
+                          final isPlaying = isCurrent && _playerState == PlayerState.playing;
+                          final imgPath = coverArtPathFor(f.path);
 
-                  Expanded(child: ListView.builder(
-                  itemCount: filtered.length,
-                  itemBuilder: (ctx, i) {
-                    final f = filtered[i];
-                    final name = f.path.split('/').last
-                        .replaceAll(RegExp(r'\.(m4a|mp3|webm|ogg|aac)$'), '');
-                    final isCurrent = nowPlayingPath.value == f.path;
-                    final isPlaying = isCurrent && _playerState == PlayerState.playing;
-                    
-                    return RepaintBoundary(child: Dismissible(
-                      key: Key(f.path),
-                      direction: DismissDirection.endToStart,
-                      background: Container(
-                        color: Colors.red,
-                        alignment: Alignment.centerRight,
-                        padding: const EdgeInsets.only(right: 20),
-                        child: const Icon(Icons.delete, color: Colors.white),
-                      ),
-                      onDismissed: (_) async {
-                        try {
-                          await f.delete();
-                          final img = File(f.path.replaceAll('.m4a', '.jpg'));
-                          if (await img.exists()) await img.delete();
-                        } catch (e) {
-    // ignore error
-}
-                        _load();
-                      },
-                      child: ListTile(
-                        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                        leading: Container(
-                          width: 52, height: 52,
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF282828),
-                            borderRadius: BorderRadius.circular(8),
-                            image: (_imgCache[f.path] ?? false)
-                                ? DecorationImage(image: FileImage(File(f.path.replaceAll('.m4a', '.jpg'))), fit: BoxFit.cover)
-                                : null,
-                          ),
-                          child: (_imgCache[f.path] ?? false)
-                              ? null 
-                              : Icon(Icons.music_note, color: isCurrent ? const Color(0xFF1DB954) : Colors.grey),
-                        ),
-                        title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontWeight: FontWeight.bold,
-                              color: isCurrent ? const Color(0xFF1DB954) : Colors.white,
-                            )),
-                        subtitle: Text(
-                          isPlaying ? '🎵 Now Playing' : 'Downloaded',
-                          style: TextStyle(
-                            color: isCurrent ? const Color(0xFF1DB954) : Colors.grey,
-                            fontSize: 12,
-                          ),
-                        ),
-                        trailing: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            ValueListenableBuilder<Set<String>>(
-                              valueListenable: likedSongs,
-                              builder: (_, liked, __) => IconButton(
-                                icon: Icon(
-                                  liked.contains(f.path) ? Icons.favorite : Icons.favorite_border,
-                                  color: liked.contains(f.path) ? Colors.red : Colors.grey,
-                                  size: 24,
+                          return RepaintBoundary(child: Dismissible(
+                            key: Key(f.path),
+                            direction: DismissDirection.endToStart,
+                            background: Container(
+                              color: Colors.red,
+                              alignment: Alignment.centerRight,
+                              padding: const EdgeInsets.only(right: 20),
+                              child: const Icon(Icons.delete, color: Colors.white),
+                            ),
+                            onDismissed: (_) async {
+                              try {
+                                await f.delete();
+                                final img = File(imgPath);
+                                if (await img.exists()) await img.delete();
+                              } catch (_) {}
+                              _load();
+                            },
+                            child: ListTile(
+                              contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                              leading: Container(
+                                width: 52, height: 52,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFF282828),
+                                  borderRadius: BorderRadius.circular(8),
+                                  image: (_imgCache[f.path] ?? false)
+                                      ? DecorationImage(image: FileImage(File(imgPath)), fit: BoxFit.cover)
+                                      : null,
                                 ),
-                                onPressed: () => toggleLike(f.path),
+                                child: (_imgCache[f.path] ?? false)
+                                    ? null
+                                    : Icon(Icons.music_note, color: isCurrent ? const Color(0xFF1DB954) : Colors.grey),
                               ),
+                              title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    color: isCurrent ? const Color(0xFF1DB954) : Colors.white,
+                                  )),
+                              subtitle: Text(
+                                isPlaying ? '🎵 Now Playing' : 'Downloaded',
+                                style: TextStyle(
+                                  color: isCurrent ? const Color(0xFF1DB954) : Colors.grey,
+                                  fontSize: 12,
+                                ),
+                              ),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  ValueListenableBuilder<Set<String>>(
+                                    valueListenable: likedSongs,
+                                    builder: (_, liked, _) => IconButton(
+                                      icon: Icon(
+                                        liked.contains(f.path) ? Icons.favorite : Icons.favorite_border,
+                                        color: liked.contains(f.path) ? Colors.red : Colors.grey,
+                                        size: 24,
+                                      ),
+                                      onPressed: () => toggleLike(f.path),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.playlist_add, color: Colors.grey, size: 26),
+                                    onPressed: () => _addToPlaylistDialog(context, f.path),
+                                  ),
+                                  Icon(
+                                    isPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled,
+                                    color: const Color(0xFF1DB954), size: 36,
+                                  ),
+                                ],
+                              ),
+                              onTap: () async {
+                                if (isCurrent) {
+                                  if (_playerState == PlayerState.playing) {
+                                    await gPlayer.pause();
+                                  } else {
+                                    await gPlayer.resume();
+                                  }
+                                  setState(() {});
+                                } else {
+                                  await _play(f);
+                                }
+                              },
                             ),
-                            IconButton(
-                              icon: const Icon(Icons.playlist_add, color: Colors.grey, size: 26),
-                              onPressed: () => _addToPlaylistDialog(context, f.path),
-                            ),
-                            Icon(
-                              isPlaying ? Icons.pause_circle_filled : Icons.play_circle_filled,
-                              color: const Color(0xFF1DB954), size: 36,
-                            ),
-                          ],
-                        ),
-                        onTap: () async {
-                          if (isCurrent) {
-                            if (_playerState == PlayerState.playing) {
-                              await gPlayer.pause();
-                            } else {
-                              await gPlayer.resume();
-                            }
-                            setState(() {});
-                          } else {
-                            await _play(f);
-                          }
+                          ));
                         },
-                      ),
-                    ));
-                  },
-                ), // end ListView.builder
-                ), // close Expanded
-                ], // close Column children list
-              ); // close Column
-              }), // end Builder
+                      )),
+                    ],
+                  );
+                }),
     );
   }
 }
@@ -2320,8 +2489,11 @@ class _BreathingWidgetState extends State<BreathingWidget> with SingleTickerProv
   @override
   void didUpdateWidget(BreathingWidget old) {
     super.didUpdateWidget(old);
-    if (widget.isPlaying && !old.isPlaying) _ctrl.repeat(reverse: true);
-    else if (!widget.isPlaying && old.isPlaying) _ctrl.animateTo(0, duration: const Duration(milliseconds: 500));
+    if (widget.isPlaying && !old.isPlaying) {
+      _ctrl.repeat(reverse: true);
+    } else if (!widget.isPlaying && old.isPlaying) {
+      _ctrl.animateTo(0, duration: const Duration(milliseconds: 500));
+    }
   }
   @override
   void dispose() { _ctrl.dispose(); super.dispose(); }

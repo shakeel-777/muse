@@ -21,6 +21,7 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
 
   Future<void> _loadPlaylists() async {
     final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
     setState(() {
       _playlists = prefs.getStringList('playlists_keys') ?? [];
     });
@@ -54,9 +55,9 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
       builder: (ctx) => AlertDialog(
         backgroundColor: const Color(0xFF282828),
         title: const Text('Rename Playlist', style: TextStyle(color: Colors.white)),
-        content: TextField(
+        content: TextFormField(
           autofocus: true,
-          controller: TextEditingController(text: oldName),
+          initialValue: oldName,
           style: const TextStyle(color: Colors.white),
           decoration: const InputDecoration(
             enabledBorder: UnderlineInputBorder(borderSide: BorderSide(color: Color(0xFF1DB954))),
@@ -71,8 +72,9 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
               if (newName.isNotEmpty && newName != oldName) {
                 final prefs = await SharedPreferences.getInstance();
                 final keys = prefs.getStringList('playlists_keys') ?? [];
-                if (!keys.contains(newName)) {
-                  keys[keys.indexOf(oldName)] = newName;
+                final oldIdx = keys.indexOf(oldName);
+                if (oldIdx != -1 && !keys.contains(newName)) {
+                  keys[oldIdx] = newName;
                   await prefs.setStringList('playlists_keys', keys);
                   final items = prefs.getStringList('playlist_$oldName') ?? [];
                   await prefs.setStringList('playlist_$newName', items);
@@ -80,7 +82,7 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
                   _loadPlaylists();
                 }
               }
-              Navigator.pop(ctx);
+              if (ctx.mounted) Navigator.pop(ctx);
             },
             child: const Text('Save', style: TextStyle(color: Color(0xFF1DB954))),
           ),
@@ -155,7 +157,7 @@ class _PlaylistsScreenState extends State<PlaylistsScreen> {
                     title: const Text('Liked Songs', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
                     subtitle: ValueListenableBuilder<Set<String>>(
                       valueListenable: likedSongs,
-                      builder: (_, liked, __) => Text('${liked.length} songs', style: const TextStyle(color: Colors.grey)),
+                      builder: (_, liked, _) => Text('${liked.length} songs', style: const TextStyle(color: Colors.grey)),
                     ),
                     onTap: () {
                       Navigator.push(context, MaterialPageRoute(builder: (_) => const LikedSongsScreen()));
@@ -211,10 +213,12 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
 
   Future<void> _loadSongs() async {
     final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getStringList('playlist_${widget.playlistName}') ?? [];
+    final existing = saved.where((path) => File(path).existsSync()).toList();
+    await prefs.setStringList('playlist_${widget.playlistName}', existing);
+    if (!mounted) return;
     setState(() {
-      _songs = prefs.getStringList('playlist_${widget.playlistName}') ?? [];
-      _songs = _songs.where((path) => File(path).existsSync()).toList();
-      prefs.setStringList('playlist_${widget.playlistName}', _songs);
+      _songs = existing;
     });
   }
   
@@ -256,8 +260,8 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                   itemCount: _songs.length,
                   itemBuilder: (context, index) {
                     final path = _songs[index];
-                    final name = path.split('/').last.replaceAll('.m4a', '');
-                    final imgPath = path.replaceAll('.m4a', '.jpg');
+                    final name = songDisplayName(path);
+                    final imgPath = coverArtPathFor(path);
                     final hasImg = File(imgPath).existsSync();
                     final isCurrent = playingPath == path;
                     
@@ -327,24 +331,30 @@ class _LikedSongsScreenState extends State<LikedSongsScreen> {
 
   Future<void> _playItem(String item) async {
     if (item.startsWith('TITLE:') || item.contains('/cache/')) {
-      setState(() => _loading = true);
-      final query = item.startsWith('TITLE:') ? item.substring(6) : item.split('/').last.replaceAll(RegExp(r'\.(m4a|mp3|webm|ogg|aac)$'), '');
+      if (mounted) setState(() => _loading = true);
+      final query = item.startsWith('TITLE:')
+          ? item.substring(6)
+          : item.split('/').last.replaceAll(RegExp(r'\.(m4a|mp3|webm|ogg|aac)$'), '');
 
+      final yt = YoutubeExplode(httpClient: YoutubeHttpClient(CustomHttpClient()));
       try {
-        final yt = YoutubeExplode();
         final results = await yt.search.search('$query audio');
         if (results.isNotEmpty) {
           gStreamQueue = List<dynamic>.from(results);
           gStreamQueueIndex = 0;
           playStreamGlobal(results.first);
         }
-      } catch (_) {}
-      setState(() => _loading = false);
+      } catch (_) {} finally {
+        yt.close();
+      }
+      if (mounted) setState(() => _loading = false);
     } else {
       // Local file
       gStreamQueue = [];
       gStreamQueueIndex = -1;
-      gPlaylist = likedSongs.value.where((s) => !s.startsWith('TITLE:')).toList();
+      gPlaylist = likedSongs.value
+          .where((s) => !s.startsWith('TITLE:') && !s.contains('/cache/') && File(s).existsSync())
+          .toList();
       gPlaylistIndex = gPlaylist.indexOf(item);
       if (gPlaylistIndex == -1) gPlaylistIndex = 0;
       playGlobal(item);
