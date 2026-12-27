@@ -1,0 +1,2207 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:audio_service/audio_service.dart';
+import 'package:audioplayers/audioplayers.dart';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:youtube_explode_dart/youtube_explode_dart.dart';
+
+import '../services/audio_fx_service.dart';
+import '../services/audio_handler.dart';
+import '../services/dj_ai_host.dart';
+import '../services/dj_service.dart';
+import '../services/import_service.dart';
+import '../services/lan_sync_service.dart';
+import '../services/metadata_service.dart';
+import '../services/stream_proxy_service.dart';
+import '../services/wifi_jam_service.dart';
+import '../services/youtube_service.dart';
+
+part 'muse_controller_dj.dart';
+part 'muse_controller_library.dart';
+part 'muse_controller_playback.dart';
+
+enum LibrarySort { recent, titleAsc }
+
+class BatchDownloadState {
+  final bool active;
+  final bool paused;
+  final String label;
+  final int total;
+  final int completed;
+  final int skipped;
+  final List<ImportedTrack> failed;
+  final String currentTrack;
+
+  const BatchDownloadState({
+    this.active = false,
+    this.paused = false,
+    this.label = '',
+    this.total = 0,
+    this.completed = 0,
+    this.skipped = 0,
+    this.failed = const [],
+    this.currentTrack = '',
+  });
+
+  int get processed => completed + skipped + failed.length;
+  double get progress => total > 0 ? (processed / total).clamp(0.0, 1.0) : 0.0;
+  bool get hasSummary => !active && total > 0;
+
+  BatchDownloadState copyWith({
+    bool? active,
+    bool? paused,
+    String? label,
+    int? total,
+    int? completed,
+    int? skipped,
+    List<ImportedTrack>? failed,
+    String? currentTrack,
+  }) {
+    return BatchDownloadState(
+      active: active ?? this.active,
+      paused: paused ?? this.paused,
+      label: label ?? this.label,
+      total: total ?? this.total,
+      completed: completed ?? this.completed,
+      skipped: skipped ?? this.skipped,
+      failed: failed ?? this.failed,
+      currentTrack: currentTrack ?? this.currentTrack,
+    );
+  }
+}
+
+class MuseController extends ChangeNotifier {
+  static final MuseController instance = MuseController();
+
+  final bool enableAudio;
+  final String? artCacheDirOverride;
+  AudioPlayer? _player;
+  AudioPlayer? _crossfadePlayer;
+  MyAudioHandler? audioHandler;
+  final LanSyncService lanSync = LanSyncService();
+  final WiFiJamService wifiJam = WiFiJamService();
+
+  /// High-frequency position stream isolated from [notifyListeners] to prevent
+  /// 5x/sec full-app widget rebuilds during playback.
+  final ValueNotifier<Duration> positionNotifier = ValueNotifier(Duration.zero);
+
+  /// Isolated theme mode notifier so [MaterialApp] only rebuilds on theme toggle.
+  final ValueNotifier<ThemeMode> themeModeNotifier = ValueNotifier(
+    ThemeMode.dark,
+  );
+
+  final Random _rng = Random();
+  bool _disposed = false;
+  bool _loopSeekInFlight = false;
+
+  @override
+  void notifyListeners() {
+    if (!_disposed) {
+      super.notifyListeners();
+    }
+  }
+
+  void _notify() => notifyListeners();
+
+  MuseController({this.enableAudio = true, this.artCacheDirOverride});
+
+  AudioPlayer get player => _player ??= AudioPlayer();
+  AudioPlayer get _crossfade => _crossfadePlayer ??= AudioPlayer();
+
+  // Playback state
+  PlayerState _playerState = PlayerState.stopped;
+  Duration _duration = Duration.zero;
+  String? _nowPlayingTitle;
+  String? _nowPlayingPath;
+  String? _nowPlayingArtist;
+  String? _currentStreamEntry;
+  Video? _currentStreamVideo;
+  bool _isBuffering = false;
+  bool _isCurrentTrackStream = false;
+  bool _needsResumeLoad = false;
+  Duration _savedResumePosition = Duration.zero;
+  String? _playbackError;
+
+  // Controls & preferences
+  bool _shuffle = false;
+  bool _repeat = false;
+  int _crossfadeSeconds = 3; // 0 = Off, 3, 5, 8, 12
+  bool _crossfadeActive = false;
+  bool _autoplayEnabled = true;
+  bool _autoplayFetching = false;
+  StreamQuality _streamQuality = StreamQuality.balanced;
+  bool _loudnessNormEnabled = true;
+  List<String> _extraMusicFolders = [];
+  NativeEqState _eqState = const NativeEqState();
+  bool _onboardingDismissed = false;
+  final Map<String, Set<String>> _jamVotes = {};
+  double _volume = 1.0;
+  bool _isMuted = false;
+  double _playbackRate = 1.0;
+  Duration? _loopStart;
+  Duration? _loopEnd;
+  bool _showInspector = true;
+  int _inspectorTab = 0; // 0 = Now Playing, 1 = Lyrics, 2 = Up Next
+  ThemeMode _themeMode = ThemeMode.dark;
+  LibrarySort _librarySort = LibrarySort.recent;
+
+  // Muse DJ 2.0 state
+  bool _djActive = false;
+  bool _djLoading = false;
+  DjPersona _djPersona = DjPersona.noir;
+  double _djDiscoveryLevel = 0.35;
+  DjAiConfig _djAiConfig = const DjAiConfig();
+  DjSet? _currentDjSet;
+  int _djSetNumber = 0;
+  int _djRequestId = 0;
+  final List<DjVibe> _recentDjVibes = [];
+  final Set<String> _recentDjTrackKeys = {};
+  TasteProfile _tasteProfile = TasteProfile();
+  String? _activeSignalKey;
+  bool _completionRecordedForActive = false;
+
+  // Private local listening insights (zero telemetry)
+  int _totalListenSeconds = 0;
+  int _unsavedListenSeconds = 0;
+  int _listenMsAccum = 0;
+  Duration? _lastPosTick;
+  List<int> _hourBuckets = List<int>.filled(24, 0);
+
+  // Queues: _localQueue holds local file paths AND portable 'TITLE:Artist - Song' entries
+  List<String> _localQueue = [];
+  int _localQueueIndex = -1;
+  List<Video> _streamQueue = [];
+  int _streamQueueIndex = -1;
+  int _playRequestId = 0;
+
+  // Background prefetch in-flight dedupe
+  final Set<String> _prefetchingKeys = {};
+
+  // High-speed in-memory caches eliminating synchronous disk stat() in build()
+  final Set<String> _existingArtFiles = {};
+  final Set<String> _knownLibraryPaths = {};
+  final Map<String, String> _localNormIndex = {};
+  List<({String artist, List<String> tracks})>? _cachedTopArtists;
+  List<DailyMix>? _cachedDailyMixes;
+  List<String>? _cachedMostPlayed;
+  ListeningStats? _cachedListeningStats;
+  final Map<String, List<String>> _artistTracksCache = {};
+  int _libraryLoadGen = 0;
+
+  // Wi-Fi Jam opaque token mapping (never expose raw host paths to LAN guests)
+  final Map<String, String> _jamTokenToEntry = {};
+  final Map<String, String> _jamEntryToToken = {};
+  int _jamTokenCounter = 0;
+
+  // Debounced preference writes for continuous sliders & throttled download UI
+  final Map<String, Timer> _prefsDebounceTimers = {};
+  DateTime _lastDownloadNotify = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // Data collections
+  List<String> _recentlyPlayed = [];
+  Set<String> _likedSongs = {};
+  List<String> _playlists = [];
+  final Map<String, List<String>> _playlistTracks = {};
+  final Map<String, String> _playlistSourceUrls = {};
+  final Map<String, int> _playCounts = {};
+  List<File> _librarySongs = [];
+  bool _libraryLoading = false;
+  String? _musicDir;
+  String? _artCacheDir;
+  final Map<String, double> _downloadProgress = {};
+  final Set<String> _downloadingEntries = {};
+  final Map<String, TrackMetadata> _trackMetadata = {};
+  bool _metadataEnriching = false;
+  http.Client? _metadataClient;
+  final List<String> _pendingMetadataEntries = [];
+
+  // Batch download state
+  BatchDownloadState _batchDownload = const BatchDownloadState();
+  bool _batchCancelled = false;
+  bool _batchPaused = false;
+  String? _batchTargetPlaylist;
+  bool _batchUpdateLiked = false;
+
+  // Sleep timer (with gentle 10-second volume fade-out + end-of-track mode)
+  Timer? _sleepTimer;
+  int _sleepSecondsLeft = 0;
+  bool _sleepEndOfTrack = false;
+
+  // Artwork palette
+  Color _artPrimary = const Color(0xFFF5B73B);
+  Color _artSecondary = const Color(0xFF18181E);
+  String? _lastPalettePath;
+
+  StreamSubscription<PlayerState>? _stateSub;
+  StreamSubscription<Duration>? _posSub;
+  StreamSubscription<Duration>? _durSub;
+  StreamSubscription<void>? _completeSub;
+  StreamSubscription<AudioEvent>? _eventErrorSub;
+  Timer? _stallTimer;
+  Duration _lastObservedPlayPos = Duration.zero;
+  DateTime _lastPosAdvanceAt = DateTime.now();
+  int _streamRecoveryAttempts = 0;
+  bool _recoveringStream = false;
+  bool _seekInFlight = false;
+  Duration? _pendingSeekTarget;
+  Duration? _pendingStartSeek;
+  DateTime? _seekGuardUntil;
+  int _crossfadeGen = 0;
+  int _volumeRampGen = 0;
+  bool _initialized = false;
+
+  // Public getters
+  bool get isPlaying => _playerState == PlayerState.playing;
+  Duration get position => positionNotifier.value;
+  Duration get duration => _duration;
+  String? get nowPlayingTitle => _nowPlayingTitle;
+  String? get nowPlayingPath => _nowPlayingPath;
+  String? get nowPlayingArtist => _nowPlayingArtist;
+  Video? get currentStreamVideo => _currentStreamVideo;
+  bool get isBuffering => _isBuffering;
+  String? get playbackError => _playbackError;
+  bool get hasTrack => _nowPlayingTitle != null;
+  bool get isStreamMode =>
+      _isCurrentTrackStream ||
+      (_localQueue.isEmpty && _streamQueue.isNotEmpty) ||
+      (_nowPlayingPath != null &&
+          (_nowPlayingPath!.startsWith('STREAM:') ||
+              _nowPlayingPath!.startsWith('TITLE:')));
+
+  bool get shuffle => _shuffle;
+  bool get repeat => _repeat;
+  bool get crossfadeEnabled => _crossfadeSeconds > 0;
+  int get crossfadeSeconds => _crossfadeSeconds;
+  bool get autoplayEnabled => _autoplayEnabled;
+  StreamQuality get streamQuality => _streamQuality;
+  bool get loudnessNormEnabled => _loudnessNormEnabled;
+  List<String> get extraMusicFolders => List.unmodifiable(_extraMusicFolders);
+  NativeEqState get eqState => _eqState;
+  bool get onboardingDismissed => _onboardingDismissed;
+  bool get showDayOneOnboarding =>
+      !_onboardingDismissed &&
+      _librarySongs.isEmpty &&
+      _likedSongs.isEmpty &&
+      _playlists.isEmpty;
+  bool get isDjActive => _djActive;
+  bool get djLoading => _djLoading;
+  DjPersona get djPersona => _djPersona;
+  double get djDiscoveryLevel => _djDiscoveryLevel;
+  DjAiConfig get djAiConfig => _djAiConfig;
+  TasteProfile get tasteProfile => _tasteProfile;
+  DjSet? get currentDjSet => _currentDjSet;
+  int get djSetNumber => _djSetNumber;
+  double get volume => _isMuted ? 0.0 : _volume;
+  double get rawVolume => _volume;
+  bool get isMuted => _isMuted;
+  double get playbackRate => _playbackRate;
+  Duration? get loopStart => _loopStart;
+  Duration? get loopEnd => _loopEnd;
+  bool get hasLoopStart => _loopStart != null;
+  bool get hasActiveLoop => _loopStart != null && _loopEnd != null;
+  bool get showInspector => _showInspector;
+  int get inspectorTab => _inspectorTab;
+  ThemeMode get themeMode => _themeMode;
+  LibrarySort get librarySort => _librarySort;
+  int get sleepMinutesLeft =>
+      _sleepSecondsLeft <= 0 ? 0 : (_sleepSecondsLeft + 59) ~/ 60;
+  bool get sleepEndOfTrack => _sleepEndOfTrack;
+  bool get hasSleepTimer => _sleepSecondsLeft > 0 || _sleepEndOfTrack;
+  Color get artPrimary => _artPrimary;
+  Color get artSecondary => _artSecondary;
+  BatchDownloadState get batchDownload => _batchDownload;
+
+  void _invalidateCollectionCaches() {
+    _cachedTopArtists = null;
+    _cachedDailyMixes = null;
+    _cachedMostPlayed = null;
+    _cachedListeningStats = null;
+    _artistTracksCache.clear();
+  }
+
+  void _rebuildLibraryIndex() {
+    _knownLibraryPaths
+      ..clear()
+      ..addAll(_librarySongs.map((f) => f.path));
+    _localNormIndex.clear();
+    for (final f in _librarySongs) {
+      final norm = _normalizeKey(f.path);
+      if (norm.isNotEmpty) {
+        _localNormIndex.putIfAbsent(norm, () => f.path);
+      }
+    }
+    _invalidateCollectionCaches();
+  }
+
+  void _debouncePref(String key, Future<void> Function() action) {
+    _prefsDebounceTimers[key]?.cancel();
+    _prefsDebounceTimers[key] = Timer(const Duration(milliseconds: 300), () {
+      _prefsDebounceTimers.remove(key);
+      if (!_disposed) {
+        unawaited(action());
+      }
+    });
+  }
+
+  /// Private, 100% local listening insights ("Muse Pulse").
+  ListeningStats get listeningStats =>
+      _cachedListeningStats ??= DjService.computeStats(
+        playCounts: _playCounts,
+        totalListenSeconds: _totalListenSeconds,
+        hourBuckets: _hourBuckets,
+        offlineCount: _librarySongs.length,
+        likedCount: _likedSongs.length,
+        playlistCount: _playlists.length,
+        topGenre: _tasteProfile.topGenre(),
+      );
+
+  /// Auto-generated personal mixes derived from the user's real collection.
+  List<DailyMix> get dailyMixes =>
+      _cachedDailyMixes ??= DjService.buildDailyMixes(
+        offlineTracks: _librarySongs.map((f) => f.path).toList(),
+        likedTracks: _likedSongs.toList(),
+        playlistTracks: _playlists
+            .expand((p) => _playlistTracks[p] ?? const <String>[])
+            .toList(),
+        playCounts: _playCounts,
+        topArtists: topArtists,
+      );
+
+  /// True when the active track is a stream not yet downloaded permanently offline.
+  bool get canDownloadCurrentTrack {
+    if (!hasTrack) return false;
+    final video = _currentStreamVideo;
+    if (video != null && !isVideoDownloaded(video)) return true;
+    final entry = _currentStreamEntry;
+    if (entry != null && entry.startsWith('TITLE:')) {
+      return findLocalMatchForQuery(entry.substring(6)) == null;
+    }
+    return false;
+  }
+
+  /// True while the active stream track is currently being saved offline.
+  bool get isCurrentTrackDownloading {
+    final video = _currentStreamVideo;
+    if (video != null) {
+      final p = _downloadProgress[video.id.value];
+      if (p != null && p < 1.0) return true;
+    }
+    final entry = _currentStreamEntry;
+    if (entry != null && entry.startsWith('TITLE:')) {
+      return isEntryDownloading(entry);
+    }
+    return false;
+  }
+
+  /// Resolved local artwork path for the currently playing track
+  /// (sidecar cover art first, then official cached cover art; zero sync I/O).
+  String? get nowPlayingArtPath =>
+      cachedArtPathFor(nowPlayingPath) ?? cachedArtPathFor(nowPlayingTitle);
+
+  /// Cached local artwork path for a local audio file OR streamed 'TITLE:' track.
+  /// Uses the in-memory index populated asynchronously (zero sync disk stat in build).
+  String? cachedArtPathFor(String? entry) {
+    if (entry == null || entry.isEmpty) return null;
+    if (!entry.startsWith('STREAM:') && !entry.startsWith('TITLE:')) {
+      final localArt = coverArtPathFor(entry);
+      if (localArt != entry && _existingArtFiles.contains(localArt)) {
+        return localArt;
+      }
+    }
+    final dir = _artCacheDir;
+    if (dir == null || dir.isEmpty) return null;
+    final key = artCacheKeyForQuery(entry);
+    if (key.isEmpty) return null;
+    final cached = '$dir${Platform.pathSeparator}$key.jpg';
+    return _existingArtFiles.contains(cached) ? cached : null;
+  }
+
+  /// Registers a newly written cover-art file in the in-memory index.
+  void _registerArtFile(String? path) {
+    if (path != null && path.isNotEmpty) {
+      _existingArtFiles.add(path);
+    }
+  }
+
+  /// Asynchronously indexes existing `.jpg` cover files in [dirPath].
+  Future<void> _indexArtDirectory(String dirPath) async {
+    try {
+      final d = Directory(dirPath);
+      if (!await d.exists()) return;
+      await for (final entity in d.list(followLinks: false)) {
+        if (entity is File && entity.path.toLowerCase().endsWith('.jpg')) {
+          _existingArtFiles.add(entity.path);
+        }
+      }
+    } catch (_) {}
+  }
+
+  /// Cached official track metadata (album, duration, artwork URL, genre).
+  TrackMetadata? trackMetadataFor(String? entry) {
+    if (entry == null || entry.isEmpty) return null;
+    final key = artCacheKeyForQuery(entry);
+    if (key.isEmpty) return null;
+    return _trackMetadata[key];
+  }
+
+  bool isEntryDownloading(String entry) =>
+      _downloadingEntries.contains(_normalizeKey(entry));
+
+  /// Real aggregate duration across tracks that have cached official duration.
+  Duration totalDurationFor(Iterable<String> entries) {
+    int totalMs = 0;
+    for (final e in entries) {
+      final d = trackMetadataFor(e)?.durationMs;
+      if (d != null && d > 0) totalMs += d;
+    }
+    return Duration(milliseconds: totalMs);
+  }
+
+  /// All collection tracks belonging to a given artist name (memoized).
+  List<String> tracksForArtist(String artist) {
+    final target = artist.trim().toLowerCase();
+    if (target.isEmpty) return const [];
+    final cached = _artistTracksCache[target];
+    if (cached != null) return cached;
+    final found = <String>[];
+    final seen = <String>{};
+
+    void scan(Iterable<String> items) {
+      for (final item in items) {
+        final parsed = splitTrackArtistTitle(item);
+        if (parsed.artist.isEmpty) continue;
+        final parts = parsed.artist
+            .split(RegExp(r',|&|\bfeat\.?\b|\bft\.?\b', caseSensitive: false))
+            .map((s) => s.trim().toLowerCase());
+        if (parts.any((a) => a == target || a.contains(target))) {
+          final norm = _normalizeKey(item);
+          if (norm.isNotEmpty && seen.add(norm)) found.add(item);
+        }
+      }
+    }
+
+    scan(_likedSongs);
+    scan(_librarySongs.map((f) => f.path));
+    for (final p in _playlists) {
+      scan(_playlistTracks[p] ?? const []);
+    }
+    final unmod = List<String>.unmodifiable(found);
+    if (_artistTracksCache.length > 200) {
+      _artistTracksCache.clear();
+    }
+    _artistTracksCache[target] = unmod;
+    return unmod;
+  }
+
+  /// Real heavy-rotation tracks ranked strictly by persisted local play counts (memoized).
+  List<String> get mostPlayedTracks {
+    if (_cachedMostPlayed != null) return _cachedMostPlayed!;
+    if (_playCounts.isEmpty) return const [];
+    final entries = _playCounts.entries.where((e) => e.value > 0).toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    _cachedMostPlayed = List<String>.unmodifiable(
+      entries
+          .map((e) => e.key)
+          .where(
+            (p) => p.startsWith('TITLE:') || _knownLibraryPaths.contains(p),
+          )
+          .take(12)
+          .toList(),
+    );
+    return _cachedMostPlayed!;
+  }
+
+  /// Artists dynamically derived from the user's real Liked Songs, Library & Playlists (memoized).
+  List<({String artist, List<String> tracks})> get topArtists {
+    if (_cachedTopArtists != null) return _cachedTopArtists!;
+    final byArtist = <String, List<String>>{};
+    final displayNames = <String, String>{};
+    final seenTracksPerArtist = <String, Set<String>>{};
+
+    void collect(Iterable<String> items) {
+      for (final item in items) {
+        final parsed = splitTrackArtistTitle(item);
+        if (parsed.artist.isEmpty) continue;
+        final parts = parsed.artist
+            .split(RegExp(r',|&|\bfeat\.?\b|\bft\.?\b', caseSensitive: false))
+            .map((s) => s.trim())
+            .where((s) => s.length >= 2);
+        final trackNorm = _normalizeKey(item);
+        if (trackNorm.isEmpty) continue;
+        for (final rawArtist in parts) {
+          final key = rawArtist.toLowerCase();
+          displayNames.putIfAbsent(key, () => rawArtist);
+          final seenSet = seenTracksPerArtist.putIfAbsent(key, () => {});
+          if (seenSet.add(trackNorm)) {
+            byArtist.putIfAbsent(key, () => []).add(item);
+          }
+        }
+      }
+    }
+
+    collect(_likedSongs);
+    collect(_librarySongs.map((f) => f.path));
+    for (final p in _playlists) {
+      collect(_playlistTracks[p] ?? const []);
+    }
+
+    final list =
+        byArtist.entries
+            .map((e) => (artist: displayNames[e.key]!, tracks: e.value))
+            .toList()
+          ..sort((a, b) => b.tracks.length.compareTo(a.tracks.length));
+    _cachedTopArtists = List.unmodifiable(list.take(16).toList());
+    return _cachedTopArtists!;
+  }
+
+  /// Instant 0ms search across Offline Library, Liked Songs, and Playlists.
+  List<({String entry, String source})> searchLocalCollection(String rawQuery) {
+    final q = rawQuery.trim().toLowerCase();
+    if (q.isEmpty) return const [];
+    final results = <({String entry, String source})>[];
+    final seen = <String>{};
+
+    for (final f in _librarySongs) {
+      final name = songDisplayName(f.path);
+      if (name.toLowerCase().contains(q) && seen.add(_normalizeKey(f.path))) {
+        results.add((entry: f.path, source: 'Offline library'));
+      }
+    }
+    for (final item in _likedSongs) {
+      final name = songDisplayName(item);
+      if (name.toLowerCase().contains(q) && seen.add(_normalizeKey(item))) {
+        results.add((entry: item, source: 'Liked songs'));
+      }
+    }
+    for (final p in _playlists) {
+      for (final item in _playlistTracks[p] ?? const <String>[]) {
+        final name = songDisplayName(item);
+        if (name.toLowerCase().contains(q) && seen.add(_normalizeKey(item))) {
+          results.add((entry: item, source: p));
+        }
+      }
+    }
+    return results.take(30).toList();
+  }
+
+  List<String> get localQueue => List.unmodifiable(_localQueue);
+  List<Video> get streamQueue => List.unmodifiable(_streamQueue);
+  List<String> get recentlyPlayed => List.unmodifiable(_recentlyPlayed);
+  Set<String> get likedSongs => Set.unmodifiable(_likedSongs);
+  List<String> get playlists => List.unmodifiable(_playlists);
+  List<File> get librarySongs => List.unmodifiable(_librarySongs);
+  bool get libraryLoading => _libraryLoading;
+  Map<String, double> get downloadProgress =>
+      Map.unmodifiable(_downloadProgress);
+
+  String? playlistSourceUrl(String name) => _playlistSourceUrls[name];
+  bool get hasLinkedPlaylists => _playlistSourceUrls.isNotEmpty;
+
+  List<String> tracksForPlaylist(String name) =>
+      List.unmodifiable(_playlistTracks[name] ?? const []);
+
+  List<String> get upcomingLocalTracks {
+    if (_localQueue.isEmpty) return const [];
+    final start = (_localQueueIndex + 1).clamp(0, _localQueue.length);
+    return _localQueue.sublist(start);
+  }
+
+  List<Video> get upcomingStreamTracks {
+    if (_streamQueue.isEmpty) return const [];
+    final start = (_streamQueueIndex + 1).clamp(0, _streamQueue.length);
+    return _streamQueue.sublist(start);
+  }
+
+  String likeKeyForCurrent() {
+    final path = _nowPlayingPath;
+    if (path == null) return '';
+    if (isStreamMode) {
+      return _currentStreamEntry ?? 'TITLE:${_nowPlayingTitle ?? path}';
+    }
+    return path;
+  }
+
+  bool get isCurrentLiked {
+    final key = likeKeyForCurrent();
+    return key.isNotEmpty && _likedSongs.contains(key);
+  }
+
+  Future<void> toggleLikeCurrent() async {
+    final key = likeKeyForCurrent();
+    if (key.isEmpty) return;
+    await toggleLike(key);
+  }
+
+  bool isVideoDownloaded(Video v) {
+    if (_musicDir == null) return false;
+    final path =
+        '$_musicDir${Platform.pathSeparator}${sanitizeSongTitle(v.title, v.id.value)}.m4a';
+    return _knownLibraryPaths.contains(path);
+  }
+
+  String localPathForVideo(Video v) {
+    final dir = _musicDir ?? '';
+    return '$dir${Platform.pathSeparator}${sanitizeSongTitle(v.title, v.id.value)}.m4a';
+  }
+
+  /// Checks if a local downloaded file already matches a 'TITLE:Artist - Song' query
+  /// using the in-memory normalized index (O(1) exact hit, zero sync disk I/O).
+  String? findLocalMatchForQuery(String query) {
+    final normQuery = _normalizeKey(query);
+    if (normQuery.isEmpty) return null;
+    final exact = _localNormIndex[normQuery];
+    if (exact != null) return exact;
+    if (normQuery.length >= 8) {
+      for (final entry in _localNormIndex.entries) {
+        if (entry.key.contains(normQuery) || normQuery.contains(entry.key)) {
+          return entry.value;
+        }
+      }
+    }
+    return null;
+  }
+
+  static String _normalizeKey(String raw) => normalizeTrackKey(raw);
+
+  Future<void> init() async {
+    if (_initialized) return;
+    _initialized = true;
+
+    await _loadPreferences();
+    if (_disposed) return;
+    if (artCacheDirOverride != null && artCacheDirOverride!.isNotEmpty) {
+      _artCacheDir = artCacheDirOverride;
+    } else if (enableAudio) {
+      try {
+        _artCacheDir = await getArtCacheDir();
+      } catch (_) {}
+      if (_disposed) return;
+    }
+    if (_artCacheDir != null) {
+      await Future.wait([
+        YouTubeService.loadVideoIdCache(_artCacheDir!),
+        _indexArtDirectory(_artCacheDir!),
+        MetadataService.loadCache(_artCacheDir!).then((loaded) {
+          if (loaded.isNotEmpty) {
+            _trackMetadata
+              ..clear()
+              ..addAll(loaded);
+          }
+        }),
+      ]);
+      if (_disposed) return;
+      if (_nowPlayingPath != null) {
+        _lastPalettePath = null;
+        _extractPalette(_nowPlayingPath);
+      }
+      notifyListeners();
+    }
+    if (enableAudio) {
+      _bindAudioListeners();
+      unawaited(
+        AudioFxService.loadAndApplySavedEq().then((loadedEq) {
+          if (!_disposed) {
+            _eqState = loadedEq;
+            notifyListeners();
+          }
+        }),
+      );
+      if (Platform.isAndroid) {
+        unawaited(AudioFxService.requestNotificationPermission());
+      }
+    }
+    await loadLibrary();
+    if (enableAudio && !_disposed) {
+      enrichLibraryMetadata();
+    }
+  }
+
+  /// Politely fetches official 600x600 square album covers, album titles, and
+  /// track durations in the background for tracks missing cached artwork.
+  Future<void> enrichLibraryMetadata({
+    Iterable<String>? priorityEntries,
+  }) async {
+    if (!enableAudio || _disposed) return;
+    if (_metadataEnriching) {
+      if (priorityEntries != null) {
+        _pendingMetadataEntries.addAll(priorityEntries);
+      }
+      return;
+    }
+    final dir = _artCacheDir;
+    if (dir == null || dir.isEmpty) return;
+
+    final queue = <String>[];
+    final seenKeys = <String>{};
+    void enqueue(Iterable<String> items) {
+      for (final item in items) {
+        final key = artCacheKeyForQuery(item);
+        if (key.isEmpty || !seenKeys.add(key)) continue;
+        if (MetadataService.shouldFetch(
+          key: key,
+          artCacheDir: dir,
+          cache: _trackMetadata,
+        )) {
+          queue.add(item);
+        }
+      }
+    }
+
+    if (_pendingMetadataEntries.isNotEmpty) {
+      enqueue(List<String>.from(_pendingMetadataEntries));
+      _pendingMetadataEntries.clear();
+    }
+    if (priorityEntries != null) enqueue(priorityEntries);
+    if (_nowPlayingPath != null) enqueue([_nowPlayingPath!]);
+    enqueue(_recentlyPlayed);
+    enqueue(_likedSongs);
+    for (final p in _playlists) {
+      enqueue(_playlistTracks[p] ?? const []);
+    }
+    enqueue(_librarySongs.map((f) => f.path));
+
+    if (queue.isEmpty) return;
+
+    _metadataEnriching = true;
+    final client = http.Client();
+    _metadataClient = client;
+    int cursor = 0;
+    int updatedSinceSave = 0;
+
+    Future<void> worker() async {
+      while (!_disposed && cursor < queue.length) {
+        final entry = queue[cursor++];
+        final meta = await MetadataService.fetchAndCache(
+          entry: entry,
+          artCacheDir: dir,
+          client: client,
+        );
+        if (_disposed) return;
+        if (meta != null && meta.key.isNotEmpty) {
+          _trackMetadata[meta.key] = meta;
+          final artFile = File('$dir${Platform.pathSeparator}${meta.key}.jpg');
+          if (await artFile.exists()) {
+            _registerArtFile(artFile.path);
+          }
+          updatedSinceSave++;
+          if (_nowPlayingPath != null &&
+              artCacheKeyForQuery(_nowPlayingPath!) == meta.key) {
+            _lastPalettePath = null;
+            _extractPalette(_nowPlayingPath);
+          }
+          if (updatedSinceSave >= 4) {
+            updatedSinceSave = 0;
+            await MetadataService.saveCache(dir, _trackMetadata);
+            notifyListeners();
+          }
+        }
+        await Future<void>.delayed(const Duration(milliseconds: 140));
+      }
+    }
+
+    try {
+      await Future.wait([worker(), worker()]);
+      if (!_disposed && updatedSinceSave > 0) {
+        await MetadataService.saveCache(dir, _trackMetadata);
+      }
+      notifyListeners();
+    } finally {
+      client.close();
+      if (identical(_metadataClient, client)) {
+        _metadataClient = null;
+      }
+      _metadataEnriching = false;
+      if (!_disposed && _pendingMetadataEntries.isNotEmpty) {
+        enrichLibraryMetadata();
+      }
+    }
+  }
+
+  Future<void> _loadPreferences() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      _likedSongs = (prefs.getStringList('liked_songs') ?? []).toSet();
+      _playlists = List<String>.from(
+        prefs.getStringList('playlists_keys') ?? [],
+      );
+      for (final p in _playlists) {
+        _playlistTracks[p] = List<String>.from(
+          prefs.getStringList('playlist_$p') ?? [],
+        );
+        final url = prefs.getString('playlist_url_$p');
+        if (url != null && url.isNotEmpty) {
+          _playlistSourceUrls[p] = url;
+        }
+      }
+      _recentlyPlayed = (prefs.getStringList('recently_played') ?? [])
+          .where((p) => p.startsWith('TITLE:') || File(p).existsSync())
+          .toList();
+      final countsJson = prefs.getString('play_counts_json');
+      if (countsJson != null && countsJson.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(countsJson) as Map<String, dynamic>;
+          _playCounts
+            ..clear()
+            ..addAll(
+              decoded.map((k, v) => MapEntry(k, (v as num?)?.toInt() ?? 0)),
+            );
+        } catch (_) {}
+      }
+      _shuffle = prefs.getBool('pref_shuffle') ?? false;
+      _repeat = prefs.getBool('pref_repeat') ?? false;
+      final savedCrossfadeSec = prefs.getInt('pref_crossfade_seconds');
+      if (savedCrossfadeSec != null) {
+        _crossfadeSeconds = savedCrossfadeSec.clamp(0, 12);
+      } else {
+        final legacyCrossfade = prefs.getBool('pref_crossfade') ?? true;
+        _crossfadeSeconds = legacyCrossfade ? 3 : 0;
+      }
+      final savedPersona = prefs.getString('pref_dj_persona');
+      if (savedPersona != null) {
+        _djPersona = DjPersona.values.firstWhere(
+          (p) => p.name == savedPersona,
+          orElse: () => DjPersona.noir,
+        );
+      }
+      _djDiscoveryLevel = (prefs.getDouble('pref_dj_discovery') ?? 0.35).clamp(
+        0.0,
+        1.0,
+      );
+      final aiJson = prefs.getString('pref_dj_ai_json');
+      if (aiJson != null && aiJson.isNotEmpty) {
+        try {
+          _djAiConfig = DjAiConfig.fromJson(
+            jsonDecode(aiJson) as Map<String, dynamic>,
+          );
+        } catch (_) {}
+      }
+      final tasteJson = prefs.getString('taste_memory_json');
+      if (tasteJson != null && tasteJson.isNotEmpty) {
+        try {
+          _tasteProfile = TasteProfile.fromJson(
+            jsonDecode(tasteJson) as Map<String, dynamic>,
+          );
+        } catch (_) {}
+      }
+      _totalListenSeconds = (prefs.getInt('total_listen_seconds') ?? 0).clamp(
+        0,
+        1 << 30,
+      );
+      final bucketsJson = prefs.getString('listen_hour_buckets_json');
+      if (bucketsJson != null && bucketsJson.isNotEmpty) {
+        try {
+          final decoded = jsonDecode(bucketsJson) as List<dynamic>;
+          _hourBuckets = List<int>.generate(
+            24,
+            (i) => i < decoded.length
+                ? ((decoded[i] as num?)?.toInt() ?? 0).clamp(0, 1 << 30)
+                : 0,
+          );
+        } catch (_) {}
+      }
+      _autoplayEnabled = prefs.getBool('pref_autoplay') ?? true;
+      final savedQuality = prefs.getString('pref_stream_quality');
+      if (savedQuality != null) {
+        _streamQuality = StreamQuality.values.firstWhere(
+          (q) => q.name == savedQuality,
+          orElse: () => StreamQuality.balanced,
+        );
+      }
+      _loudnessNormEnabled = prefs.getBool('pref_loudness_norm') ?? true;
+      _extraMusicFolders = List<String>.from(
+        prefs.getStringList('extra_music_folders') ?? const [],
+      );
+      _onboardingDismissed =
+          prefs.getBool('pref_onboarding_dismissed') ?? false;
+      _volume = (prefs.getDouble('pref_volume') ?? 1.0).clamp(0.0, 1.0);
+      _playbackRate = (prefs.getDouble('pref_playback_rate') ?? 1.0).clamp(
+        0.5,
+        2.0,
+      );
+      _showInspector = prefs.getBool('pref_show_inspector') ?? true;
+      final savedTheme = prefs.getString('pref_theme_mode');
+      _themeMode = savedTheme == 'light' ? ThemeMode.light : ThemeMode.dark;
+      themeModeNotifier.value = _themeMode;
+
+      // Restore last listening session (paused, ready to press Play/Space)
+      final lastEntry = prefs.getString('last_session_entry');
+      if (lastEntry != null &&
+          lastEntry.isNotEmpty &&
+          (lastEntry.startsWith('TITLE:') || File(lastEntry).existsSync())) {
+        final savedQueue = (prefs.getStringList('last_session_queue') ?? [])
+            .where((e) => e.startsWith('TITLE:') || File(e).existsSync())
+            .toList();
+        _localQueue = savedQueue.isNotEmpty ? savedQueue : [lastEntry];
+        final idx = _localQueue.indexOf(lastEntry);
+        _localQueueIndex = idx >= 0 ? idx : 0;
+        final parsed = splitTrackArtistTitle(lastEntry);
+        _nowPlayingTitle = songDisplayName(lastEntry);
+        _nowPlayingPath = lastEntry;
+        _isCurrentTrackStream = lastEntry.startsWith('TITLE:');
+        _currentStreamEntry = _isCurrentTrackStream ? lastEntry : null;
+        _nowPlayingArtist = parsed.artist.isNotEmpty
+            ? parsed.artist
+            : (_isCurrentTrackStream ? 'Ready to stream' : 'Offline library');
+        final savedPosMs = prefs.getInt('last_session_pos_ms') ?? 0;
+        final savedDurMs = prefs.getInt('last_session_dur_ms') ?? 0;
+        _savedResumePosition = Duration(
+          milliseconds: savedPosMs.clamp(0, 86400000),
+        );
+        positionNotifier.value = _savedResumePosition;
+        _duration = Duration(milliseconds: savedDurMs.clamp(0, 86400000));
+        _needsResumeLoad = true;
+        _extractPalette(lastEntry);
+      }
+
+      _invalidateCollectionCaches();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  double _effectiveVolume({bool? forStream}) {
+    if (_isMuted) return 0.0;
+    final streaming = forStream ?? _isCurrentTrackStream;
+    if (_loudnessNormEnabled && streaming) {
+      return (_volume * 0.88).clamp(0.0, 1.0);
+    }
+    return _volume.clamp(0.0, 1.0);
+  }
+
+  void _bindAudioListeners() {
+    final p = player;
+    p.setReleaseMode(ReleaseMode.release);
+    _crossfade.setReleaseMode(ReleaseMode.release);
+    p.setVolume(_effectiveVolume());
+
+    _stateSub = p.onPlayerStateChanged.listen((s) {
+      _playerState = s;
+      if (s == PlayerState.playing) {
+        _isBuffering = false;
+        _lastPosAdvanceAt = DateTime.now();
+        _lastObservedPlayPos = positionNotifier.value;
+      }
+      notifyListeners();
+    });
+
+    _durSub = p.onDurationChanged.listen((d) {
+      if (d > Duration.zero) {
+        _duration = d;
+        notifyListeners();
+      }
+    });
+
+    _posSub = p.onPositionChanged.listen((pos) {
+      if (_seekInFlight ||
+          (_seekGuardUntil != null &&
+              DateTime.now().isBefore(_seekGuardUntil!))) {
+        return;
+      }
+      if (pos != _lastObservedPlayPos) {
+        _lastObservedPlayPos = pos;
+        _lastPosAdvanceAt = DateTime.now();
+      }
+      positionNotifier.value = pos;
+      audioHandler?.syncPosition(pos);
+
+      // Accumulate real active listening duration locally (ignoring seeks/jumps)
+      if (_playerState == PlayerState.playing) {
+        final prev = _lastPosTick;
+        if (prev != null) {
+          final deltaMs = (pos - prev).inMilliseconds;
+          if (deltaMs > 0 && deltaMs <= 3000) {
+            _listenMsAccum += deltaMs;
+            if (_listenMsAccum >= 1000) {
+              final wholeSecs = _listenMsAccum ~/ 1000;
+              _listenMsAccum -= wholeSecs * 1000;
+              _totalListenSeconds += wholeSecs;
+              _unsavedListenSeconds += wholeSecs;
+              if (_unsavedListenSeconds >= 30) {
+                _flushListenSeconds();
+              }
+            }
+          }
+        }
+        _lastPosTick = pos;
+      } else {
+        _lastPosTick = null;
+      }
+
+      // Implicit completion signal (> 75% played) teaches on-device Taste Memory
+      if (_playerState == PlayerState.playing &&
+          !_completionRecordedForActive &&
+          _activeSignalKey != null &&
+          _duration.inSeconds >= 30 &&
+          pos.inMilliseconds >= (_duration.inMilliseconds * 0.75)) {
+        _completionRecordedForActive = true;
+        final genre = trackMetadataFor(_activeSignalKey)?.genre;
+        _tasteProfile.recordCompletion(entry: _activeSignalKey!, genre: genre);
+        _persistTasteProfile();
+      }
+
+      // Enforce A-B section loop seamlessly without disk writes or overlapping seeks
+      if (_loopStart != null &&
+          _loopEnd != null &&
+          pos >= _loopEnd! &&
+          !_loopSeekInFlight) {
+        _loopSeekInFlight = true;
+        _lastPosTick = null;
+        seek(_loopStart!, persist: false).whenComplete(() {
+          _loopSeekInFlight = false;
+        });
+        return;
+      }
+
+      if (_playerState == PlayerState.playing &&
+          _crossfadeSeconds > 0 &&
+          !_crossfadeActive &&
+          !_repeat &&
+          !_sleepEndOfTrack &&
+          !hasActiveLoop &&
+          _duration.inSeconds >= _crossfadeSeconds + 6) {
+        final remainingMs = (_duration - pos).inMilliseconds;
+        if (remainingMs <= _crossfadeSeconds * 1000 && remainingMs > 500) {
+          if (_localQueue.isNotEmpty) {
+            final nextIdx = _nextLocalIndex();
+            if (nextIdx != null && nextIdx < _localQueue.length) {
+              _maybeCrossfadeLocalOrTitle(_localQueue[nextIdx], nextIdx);
+            }
+          } else if (_streamQueue.isNotEmpty && !_shuffle) {
+            final nextIdx = _streamQueueIndex + 1;
+            if (nextIdx < _streamQueue.length) {
+              final nextVideo = _streamQueue[nextIdx];
+              final direct = YouTubeService.cachedDirectStreamFor(
+                nextVideo.id.value,
+                quality: _streamQuality,
+              );
+              if (direct != null) {
+                _doCrossfadeStreamVideo(nextVideo, nextIdx, direct);
+              }
+            }
+          }
+        }
+      }
+    });
+
+    _completeSub = p.onPlayerComplete.listen((_) {
+      if (!_crossfadeActive) {
+        if (_sleepEndOfTrack) {
+          _sleepEndOfTrack = false;
+          pausePlayback();
+          notifyListeners();
+          return;
+        }
+        playNext(userInitiated: false);
+      }
+    });
+
+    // Catch asynchronous native GStreamer / MediaPlayer errors that audioplayers
+    // otherwise only logs to stdout (prevents silent mid-song stops).
+    _eventErrorSub = p.eventStream.listen(
+      (_) {},
+      onError: (Object err, StackTrace _) {
+        _handleNativeAudioError(err);
+      },
+    );
+
+    // Lightweight watchdog for silent GStreamer buffer stalls on streams.
+    _stallTimer?.cancel();
+    _stallTimer = Timer.periodic(const Duration(seconds: 4), (_) {
+      if (_disposed ||
+          !enableAudio ||
+          !_isCurrentTrackStream ||
+          _playerState != PlayerState.playing ||
+          _isBuffering ||
+          _crossfadeActive ||
+          _recoveringStream ||
+          _seekInFlight) {
+        return;
+      }
+      final stalledFor = DateTime.now().difference(_lastPosAdvanceAt);
+      if (stalledFor >= const Duration(seconds: 14)) {
+        _handleNativeAudioError('Stream stalled without advancing');
+      }
+    });
+  }
+
+  Future<void> _handleNativeAudioError(Object err) async {
+    if (_disposed || !enableAudio || _crossfadeActive || _recoveringStream) {
+      return;
+    }
+    final reqId = _playRequestId;
+    final video = _currentStreamVideo;
+    if (_isCurrentTrackStream && video != null && _streamRecoveryAttempts < 1) {
+      _recoveringStream = true;
+      _streamRecoveryAttempts++;
+      final resumePos = positionNotifier.value;
+      _isBuffering = true;
+      notifyListeners();
+      try {
+        YouTubeService.invalidateDirectStream(video.id.value);
+        try {
+          await player.stop();
+        } catch (_) {}
+        if (_disposed || _playRequestId != reqId) return;
+        final tempPath = await YouTubeService.cacheStreamToTemp(video);
+        if (_disposed || _playRequestId != reqId) return;
+        _nowPlayingPath = tempPath;
+        await player.setVolume(_effectiveVolume(forStream: true));
+        await player.play(DeviceFileSource(tempPath));
+        if (_disposed || _playRequestId != reqId) return;
+        if (resumePos > const Duration(seconds: 2)) {
+          try {
+            await player.seek(resumePos).timeout(const Duration(seconds: 3));
+          } catch (_) {}
+        }
+        if ((_playbackRate - 1.0).abs() > 0.01) {
+          try {
+            await player.setPlaybackRate(_playbackRate);
+          } catch (_) {}
+        }
+        if (_disposed || _playRequestId != reqId) return;
+        _isBuffering = false;
+        _playbackError = null;
+        _lastPosAdvanceAt = DateTime.now();
+        notifyListeners();
+        return;
+      } catch (_) {
+        // Fall through to honest error banner below
+      } finally {
+        _recoveringStream = false;
+      }
+    }
+
+    if (_disposed || _playRequestId != reqId) return;
+    _isBuffering = false;
+    _playerState = PlayerState.stopped;
+    unawaited(player.stop().catchError((_) {}));
+    final label = _nowPlayingTitle ?? 'track';
+    _playbackError = 'Playback interrupted for "$label". Tap Retry or Next.';
+    notifyListeners();
+  }
+
+  /// Resolves a fast local loopback range-proxy URL for [direct] (or falls back
+  /// to the raw direct URL only if total size is unknown).
+  Future<Source> _sourceForDirectStream(
+    Video video,
+    DirectStreamInfo direct, {
+    StreamQuality? quality,
+  }) async {
+    if (direct.totalBytes > 0) {
+      try {
+        final proxyUri = await LocalStreamProxy.instance.proxyUrlFor(
+          video: video,
+          direct: direct,
+          quality: quality ?? _streamQuality,
+        );
+        return UrlSource(proxyUri.toString());
+      } catch (_) {}
+    }
+    return UrlSource(direct.url.toString());
+  }
+
+  Future<void> _scanAudioFiles(
+    Directory root,
+    List<File> out,
+    Set<String> seenPaths,
+    Set<String> foundArt, {
+    int depth = 0,
+  }) async {
+    if (depth > 3 || out.length >= 4000) return;
+    if (!await root.exists()) return;
+    try {
+      await for (final entity in root.list(followLinks: false)) {
+        if (out.length >= 4000) return;
+        if (entity is File) {
+          final ext = entity.path.split('.').last.toLowerCase();
+          if (ext == 'jpg') {
+            foundArt.add(entity.path);
+          } else if (supportedAudioExtensions.contains(ext) &&
+              seenPaths.add(entity.path)) {
+            try {
+              if (await entity.length() > 0) out.add(entity);
+            } catch (_) {}
+          }
+        } else if (entity is Directory && depth < 3) {
+          final base = entity.path
+              .replaceAll('\\', '/')
+              .split('/')
+              .where((s) => s.isNotEmpty)
+              .lastOrNull;
+          if (base != null && !base.startsWith('.')) {
+            await _scanAudioFiles(
+              entity,
+              out,
+              seenPaths,
+              foundArt,
+              depth: depth + 1,
+            );
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> loadLibrary() async {
+    if (!enableAudio && _extraMusicFolders.isEmpty) return;
+    final gen = ++_libraryLoadGen;
+    _libraryLoading = true;
+    notifyListeners();
+    try {
+      final songs = <File>[];
+      final seenPaths = <String>{};
+      final foundArt = <String>{};
+      if (enableAudio) {
+        final dirPath = await getMusicDir();
+        _musicDir = dirPath;
+        await _scanAudioFiles(Directory(dirPath), songs, seenPaths, foundArt);
+      }
+      for (final extra in _extraMusicFolders) {
+        await _scanAudioFiles(Directory(extra), songs, seenPaths, foundArt);
+      }
+      if (_disposed || gen != _libraryLoadGen) return;
+      await _sortLibraryListAsync(songs);
+      if (_disposed || gen != _libraryLoadGen) return;
+      _librarySongs = songs;
+      _existingArtFiles.addAll(foundArt);
+      _rebuildLibraryIndex();
+    } catch (_) {
+      // Keep existing state if disk read fails
+    } finally {
+      if (!_disposed && gen == _libraryLoadGen) {
+        _libraryLoading = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  void setLibrarySort(LibrarySort sort) {
+    if (_librarySort == sort) return;
+    _librarySort = sort;
+    unawaited(
+      _sortLibraryListAsync(_librarySongs).then((_) {
+        if (!_disposed) notifyListeners();
+      }),
+    );
+  }
+
+  Future<void> _sortLibraryListAsync(List<File> list) async {
+    if (_librarySort == LibrarySort.titleAsc) {
+      list.sort(
+        (a, b) =>
+            songDisplayName(a.path)
+                .toLowerCase()
+                .compareTo(songDisplayName(b.path).toLowerCase()),
+      );
+    } else {
+      final mtimes = <String, DateTime>{};
+      final epoch = DateTime.fromMillisecondsSinceEpoch(0);
+      for (final f in list) {
+        try {
+          mtimes[f.path] = (await f.stat()).modified;
+        } catch (_) {
+          mtimes[f.path] = epoch;
+        }
+      }
+      list.sort(
+        (a, b) => (mtimes[b.path] ?? epoch).compareTo(mtimes[a.path] ?? epoch),
+      );
+    }
+  }
+
+  Future<void> deleteSong(File file) async {
+    final path = file.path;
+    final imgPath = coverArtPathFor(path);
+    try {
+      if (await file.exists()) await file.delete();
+      final img = File(imgPath);
+      if (await img.exists()) await img.delete();
+    } catch (_) {}
+
+    _librarySongs.removeWhere((f) => f.path == path);
+    _existingArtFiles.remove(imgPath);
+    final countRemoved = _playCounts.remove(path) != null;
+    _jamVotes.remove(path);
+    _recentlyPlayed.remove(path);
+
+    final updatedPlaylists = <String>[];
+    for (final p in _playlists) {
+      final list = _playlistTracks[p];
+      if (list != null && list.remove(path)) {
+        updatedPlaylists.add(p);
+      }
+    }
+    final likedRemoved = _likedSongs.remove(path);
+
+    int removedBeforeCurrent = 0;
+    for (int i = 0; i < _localQueue.length; i++) {
+      if (_localQueue[i] == path && i < _localQueueIndex) {
+        removedBeforeCurrent++;
+      }
+    }
+    _localQueue.removeWhere((p) => p == path);
+    if (_localQueue.isEmpty) {
+      _localQueueIndex = -1;
+    } else {
+      _localQueueIndex = (_localQueueIndex - removedBeforeCurrent).clamp(
+        0,
+        _localQueue.length - 1,
+      );
+    }
+
+    final deletedActive = _nowPlayingPath == path;
+    if (deletedActive) {
+      _playRequestId++;
+      _volumeRampGen++;
+      _pendingSeekTarget = null;
+      _pendingStartSeek = null;
+      _seekGuardUntil = null;
+      await _cancelCrossfade(restoreVolume: false);
+      if (enableAudio) {
+        try {
+          await player.stop();
+        } catch (_) {}
+      }
+      _playerState = PlayerState.stopped;
+      _isBuffering = false;
+      _playbackError = null;
+      _nowPlayingTitle = null;
+      _nowPlayingPath = null;
+      _nowPlayingArtist = null;
+      _currentStreamEntry = null;
+      _currentStreamVideo = null;
+      _activeSignalKey = null;
+      _lastPalettePath = null;
+      _isCurrentTrackStream = false;
+      _needsResumeLoad = false;
+      _djActive = false;
+      _currentDjSet = null;
+      _localQueueIndex = -1;
+      _loopStart = null;
+      _loopEnd = null;
+      positionNotifier.value = Duration.zero;
+      _duration = Duration.zero;
+      audioHandler?.clearPlayback();
+    }
+
+    _rebuildLibraryIndex();
+    _invalidateCollectionCaches();
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList('recently_played', _recentlyPlayed);
+      if (countRemoved) {
+        await prefs.setString('play_counts_json', jsonEncode(_playCounts));
+      }
+      for (final p in updatedPlaylists) {
+        final list = _playlistTracks[p];
+        if (list != null) {
+          await prefs.setStringList('playlist_$p', list);
+        }
+      }
+      if (likedRemoved) {
+        await prefs.setStringList('liked_songs', _likedSongs.toList());
+      }
+      if (deletedActive) {
+        await prefs.remove('last_session_entry');
+      }
+    } catch (_) {}
+    notifyListeners();
+  }
+
+  void clearPlaybackError() {
+    if (_playbackError == null) return;
+    _playbackError = null;
+    notifyListeners();
+  }
+
+  Future<void> _persistSession() async {
+    try {
+      final entry =
+          (_localQueue.isNotEmpty &&
+              _localQueueIndex >= 0 &&
+              _localQueueIndex < _localQueue.length)
+          ? _localQueue[_localQueueIndex]
+          : (_currentStreamEntry != null &&
+                _currentStreamEntry!.startsWith('TITLE:'))
+          ? _currentStreamEntry
+          : (_nowPlayingTitle != null && isStreamMode)
+          ? 'TITLE:$_nowPlayingTitle'
+          : _nowPlayingPath;
+      if (entry == null || entry.isEmpty || entry.startsWith('STREAM:')) return;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('last_session_entry', entry);
+      await prefs.setInt(
+        'last_session_pos_ms',
+        positionNotifier.value.inMilliseconds,
+      );
+      await prefs.setInt('last_session_dur_ms', _duration.inMilliseconds);
+      if (_localQueue.isNotEmpty) {
+        final total = _localQueue.length;
+        final center = _localQueueIndex.clamp(0, total - 1);
+        final start = (center - 25).clamp(0, total > 100 ? total - 100 : 0);
+        final end = (start + 100).clamp(0, total);
+        await prefs.setStringList(
+          'last_session_queue',
+          _localQueue.sublist(start, end),
+        );
+      } else {
+        await prefs.remove('last_session_queue');
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _cancelCrossfade({bool restoreVolume = true}) async {
+    if (!_crossfadeActive) return;
+    _crossfadeGen++;
+    _volumeRampGen++;
+    _crossfadeActive = false;
+    if (enableAudio && !_disposed) {
+      try {
+        await _crossfade.stop();
+        if (restoreVolume && !_disposed) {
+          await player.setVolume(_effectiveVolume());
+        }
+      } catch (_) {}
+    }
+  }
+
+  /// Smooth 60ms volume micro-ramp eliminating digital pops/clicks on pause & resume.
+  Future<void> _rampVolume(double from, double to, int gen) async {
+    if (!enableAudio ||
+        _disposed ||
+        _isMuted ||
+        _crossfadeActive ||
+        _volumeRampGen != gen) {
+      return;
+    }
+    const steps = 4;
+    for (int i = 1; i <= steps; i++) {
+      if (_disposed || _isMuted || _crossfadeActive || _volumeRampGen != gen) {
+        return;
+      }
+      final v = (from + (to - from) * (i / steps)).clamp(0.0, 1.0);
+      try {
+        await player.setVolume(v);
+      } catch (_) {}
+      if (i < steps) {
+        await Future<void>.delayed(const Duration(milliseconds: 15));
+      }
+    }
+  }
+
+  Future<void> playOrResume() async {
+    if (!enableAudio || !hasTrack) return;
+    if (_needsResumeLoad && _nowPlayingPath != null) {
+      final resumeAt = _savedResumePosition;
+      _needsResumeLoad = false;
+      if (_localQueue.isEmpty && _currentStreamVideo != null) {
+        await playStreamTrack(
+          _currentStreamVideo!,
+          queue: _streamQueue,
+          index: _streamQueueIndex,
+        );
+      } else {
+        final targetEntry =
+            (_localQueue.isNotEmpty &&
+                _localQueueIndex >= 0 &&
+                _localQueueIndex < _localQueue.length)
+            ? _localQueue[_localQueueIndex]
+            : _nowPlayingPath!;
+        await playLocalTrack(
+          targetEntry,
+          queue: _localQueue.isNotEmpty ? _localQueue : null,
+          index: _localQueueIndex >= 0 ? _localQueueIndex : null,
+        );
+      }
+      if (!_disposed &&
+          _playbackError == null &&
+          _nowPlayingPath != null &&
+          resumeAt > const Duration(seconds: 2)) {
+        await seek(resumeAt);
+      }
+      return;
+    }
+    if (!isPlaying) {
+      if (_playerState == PlayerState.stopped ||
+          _playerState == PlayerState.completed) {
+        await retryCurrentStream();
+      } else {
+        final gen = ++_volumeRampGen;
+        final targetVol = _effectiveVolume();
+        if (targetVol > 0.02 && !_isMuted) {
+          try {
+            await player.setVolume(0.0);
+          } catch (_) {}
+        }
+        await player.resume();
+        if (targetVol > 0.02 && !_isMuted && _volumeRampGen == gen) {
+          unawaited(_rampVolume(0.0, targetVol, gen));
+        }
+      }
+    }
+  }
+
+  Future<void> pausePlayback({bool fadeOut = true}) async {
+    if (!enableAudio) return;
+    _lastPosTick = null;
+    await _cancelCrossfade(restoreVolume: false);
+    if (_isBuffering || _recoveringStream) {
+      _playRequestId++;
+      _volumeRampGen++;
+      _isBuffering = false;
+      _pendingStartSeek = null;
+      try {
+        await player.stop();
+      } catch (_) {}
+      _playerState = PlayerState.stopped;
+      notifyListeners();
+      return;
+    }
+    if (isPlaying) {
+      final reqId = _playRequestId;
+      final gen = ++_volumeRampGen;
+      final baseVol = _effectiveVolume();
+      if (fadeOut && baseVol > 0.02 && !_isMuted) {
+        await _rampVolume(baseVol, 0.0, gen);
+        if (_disposed || _playRequestId != reqId || _volumeRampGen != gen) {
+          return;
+        }
+      }
+      await player.pause();
+      if (!_disposed && _playRequestId == reqId && _volumeRampGen == gen) {
+        try {
+          await player.setVolume(_effectiveVolume());
+        } catch (_) {}
+      }
+      _persistSession();
+      _flushListenSeconds();
+    }
+  }
+
+  Future<void> togglePlayPause() async {
+    if (!enableAudio || !hasTrack) return;
+    if (isPlaying || _isBuffering) {
+      await pausePlayback();
+    } else {
+      await playOrResume();
+    }
+  }
+
+  Future<void> seek(Duration pos, {bool persist = true}) async {
+    _lastPosTick = null;
+    final maxMs = _duration.inMilliseconds;
+    final targetMs = pos.inMilliseconds < 0
+        ? 0
+        : (maxMs > 0 && pos.inMilliseconds > maxMs
+              ? maxMs
+              : pos.inMilliseconds);
+    final clamped = Duration(milliseconds: targetMs);
+    positionNotifier.value = clamped;
+    if (!enableAudio) return;
+    await _cancelCrossfade();
+    audioHandler?.syncPosition(clamped, force: true);
+    if (_isBuffering || _recoveringStream) {
+      _pendingStartSeek = clamped;
+    } else if (_needsResumeLoad ||
+        _playerState == PlayerState.stopped ||
+        _playerState == PlayerState.completed) {
+      _savedResumePosition = clamped;
+      _needsResumeLoad = true;
+    } else {
+      _pendingSeekTarget = clamped;
+      _seekGuardUntil = DateTime.now().add(const Duration(milliseconds: 800));
+      await _drainSeekQueue();
+    }
+    if (persist) {
+      _persistSession();
+    }
+  }
+
+  Future<void> _drainSeekQueue() async {
+    if (_seekInFlight || _disposed || !enableAudio) return;
+    _seekInFlight = true;
+    final reqId = _playRequestId;
+    try {
+      while (_pendingSeekTarget != null &&
+          !_disposed &&
+          _playRequestId == reqId) {
+        final target = _pendingSeekTarget!;
+        _pendingSeekTarget = null;
+        _seekGuardUntil = DateTime.now().add(const Duration(milliseconds: 800));
+        bool ok = false;
+        try {
+          await player.seek(target).timeout(const Duration(seconds: 4));
+          ok = true;
+        } catch (_) {
+          ok = false;
+        }
+        if (_disposed || _playRequestId != reqId) return;
+        if (ok) {
+          _lastObservedPlayPos = target;
+          _lastPosAdvanceAt = DateTime.now();
+          if (_pendingSeekTarget == null) {
+            positionNotifier.value = target;
+            audioHandler?.syncPosition(target, force: true);
+          }
+          _seekGuardUntil = DateTime.now().add(
+            const Duration(milliseconds: 350),
+          );
+        } else if (_isCurrentTrackStream &&
+            _currentStreamVideo != null &&
+            !_recoveringStream &&
+            _streamRecoveryAttempts < 1) {
+          // Rare non-WebM DASH stream fallback: cache locally where pull-mode seeking always succeeds.
+          _pendingSeekTarget = null;
+          await _seekViaCachedStream(_currentStreamVideo!, target, reqId);
+          return;
+        }
+      }
+    } finally {
+      _seekInFlight = false;
+      if (!_disposed && _pendingSeekTarget != null) {
+        unawaited(_drainSeekQueue());
+      }
+    }
+  }
+
+  Future<void> _seekViaCachedStream(
+    Video video,
+    Duration target,
+    int reqId,
+  ) async {
+    if (_disposed || _playRequestId != reqId || _recoveringStream) return;
+    _recoveringStream = true;
+    _streamRecoveryAttempts++;
+    final wasPlaying = isPlaying;
+    _isBuffering = true;
+    notifyListeners();
+    try {
+      try {
+        await player.stop();
+      } catch (_) {}
+      if (_disposed || _playRequestId != reqId) return;
+      final tempPath = await YouTubeService.cacheStreamToTemp(video);
+      if (_disposed || _playRequestId != reqId) return;
+      _nowPlayingPath = tempPath;
+      await player.setVolume(_effectiveVolume(forStream: true));
+      await player.play(DeviceFileSource(tempPath));
+      if (_disposed || _playRequestId != reqId) return;
+      try {
+        await player.seek(target).timeout(const Duration(seconds: 4));
+      } catch (_) {}
+      if ((_playbackRate - 1.0).abs() > 0.01) {
+        try {
+          await player.setPlaybackRate(_playbackRate);
+        } catch (_) {}
+      }
+      if (!wasPlaying) {
+        try {
+          await player.pause();
+        } catch (_) {}
+      }
+      _lastObservedPlayPos = target;
+      _lastPosAdvanceAt = DateTime.now();
+      positionNotifier.value = target;
+      audioHandler?.syncPosition(target, force: true);
+      _isBuffering = false;
+      _playbackError = null;
+      notifyListeners();
+    } catch (_) {
+      if (!_disposed && _playRequestId == reqId) {
+        _isBuffering = false;
+        notifyListeners();
+      }
+    } finally {
+      _recoveringStream = false;
+    }
+  }
+
+  Future<void> seekRelative(Duration delta) async {
+    await seek(positionNotifier.value + delta);
+  }
+
+  Future<void> setVolume(double v) async {
+    _volumeRampGen++;
+    _volume = v.clamp(0.0, 1.0);
+    if (_volume > 0 && _isMuted) _isMuted = false;
+    notifyListeners();
+    if (enableAudio && !_crossfadeActive) {
+      await player.setVolume(_effectiveVolume());
+    }
+    _debouncePref('pref_volume', () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setDouble('pref_volume', _volume);
+      } catch (_) {}
+    });
+  }
+
+  Future<void> toggleMute() async {
+    _volumeRampGen++;
+    _isMuted = !_isMuted;
+    notifyListeners();
+    if (enableAudio) {
+      if (_isMuted && _crossfadeActive) {
+        try {
+          await _crossfade.setVolume(0.0);
+        } catch (_) {}
+      }
+      if (!_crossfadeActive || _isMuted) {
+        await player.setVolume(_effectiveVolume());
+      }
+    }
+  }
+
+  Future<void> setStreamQuality(StreamQuality quality) async {
+    if (_streamQuality == quality) return;
+    _streamQuality = quality;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('pref_stream_quality', quality.name);
+    } catch (_) {}
+  }
+
+  Future<void> toggleLoudnessNorm() async {
+    _volumeRampGen++;
+    _loudnessNormEnabled = !_loudnessNormEnabled;
+    notifyListeners();
+    if (enableAudio && !_crossfadeActive) {
+      try {
+        await player.setVolume(_effectiveVolume());
+      } catch (_) {}
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_loudness_norm', _loudnessNormEnabled);
+    } catch (_) {}
+  }
+
+  Future<bool> addExtraMusicFolder(String rawPath) async {
+    var path = rawPath.trim();
+    if (path.isEmpty) return false;
+    if (enableAudio && Platform.isAndroid) {
+      await AudioFxService.requestAudioPermission();
+    }
+    if (path.startsWith('~/') && !Platform.isWindows) {
+      final home = Platform.environment['HOME'];
+      if (home != null && home.isNotEmpty) {
+        path = '$home${path.substring(1)}';
+      }
+    }
+    final dir = Directory(path);
+    if (!await dir.exists()) return false;
+    final resolved = dir.path;
+    if (_extraMusicFolders.contains(resolved) || resolved == _musicDir) {
+      return false;
+    }
+    _extraMusicFolders = [..._extraMusicFolders, resolved];
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList('extra_music_folders', _extraMusicFolders);
+    } catch (_) {}
+    await loadLibrary();
+    notifyListeners();
+    return true;
+  }
+
+  Future<void> removeExtraMusicFolder(String path) async {
+    if (!_extraMusicFolders.contains(path)) return;
+    _extraMusicFolders = _extraMusicFolders.where((p) => p != path).toList();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList('extra_music_folders', _extraMusicFolders);
+    } catch (_) {}
+    if (!enableAudio && _extraMusicFolders.isEmpty) {
+      _librarySongs = [];
+      _rebuildLibraryIndex();
+      notifyListeners();
+      return;
+    }
+    await loadLibrary();
+    notifyListeners();
+  }
+
+  Future<StorageUsageReport> computeStorageUsage() async {
+    if (!enableAudio) {
+      return const StorageUsageReport(
+        offlineBytes: 0,
+        streamCacheBytes: 0,
+        artCacheBytes: 0,
+        cachedVideoIdCount: 0,
+      );
+    }
+    final musicDir = _musicDir ?? await getMusicDir();
+    return YouTubeService.computeStorageUsage(
+      musicDir: musicDir,
+      artCacheDir: _artCacheDir,
+    );
+  }
+
+  Future<int> clearStreamCache() async {
+    if (!enableAudio) return 0;
+    LocalStreamProxy.instance.clearCache();
+    return YouTubeService.clearStreamCache();
+  }
+
+  Future<void> setEqEnabled(bool enabled) async {
+    _eqState = _eqState.copyWith(enabled: enabled);
+    notifyListeners();
+    await AudioFxService.applyFullState(_eqState);
+  }
+
+  Future<void> applyEqPreset(EqPreset preset) async {
+    final count = _eqState.bandLevels.length;
+    final levels = List<int>.generate(
+      count,
+      (i) => i < preset.bandMillibels.length
+          ? preset.bandMillibels[i].clamp(_eqState.minLevel, _eqState.maxLevel)
+          : 0,
+    );
+    _eqState = _eqState.copyWith(
+      enabled: true,
+      activePresetId: preset.id,
+      bandLevels: levels,
+      bassStrength: preset.bassBoostStrength.clamp(0, 1000),
+    );
+    notifyListeners();
+    await AudioFxService.applyFullState(_eqState);
+  }
+
+  Future<void> setEqBandLevel(int index, int level) async {
+    if (index < 0 || index >= _eqState.bandLevels.length) return;
+    final updated = List<int>.from(_eqState.bandLevels);
+    updated[index] = level.clamp(_eqState.minLevel, _eqState.maxLevel);
+    _eqState = _eqState.copyWith(
+      enabled: true,
+      activePresetId: 'custom',
+      bandLevels: updated,
+    );
+    notifyListeners();
+    _debouncePref('pref_eq', () => AudioFxService.applyFullState(_eqState));
+  }
+
+  Future<void> setEqBassBoost(int strength) async {
+    _eqState = _eqState.copyWith(
+      enabled: true,
+      bassStrength: strength.clamp(0, 1000),
+    );
+    notifyListeners();
+    _debouncePref('pref_eq', () => AudioFxService.applyFullState(_eqState));
+  }
+
+  Future<void> applyOnboardingSeeds({
+    required List<String> genres,
+    required List<String> artists,
+  }) async {
+    for (final g in genres) {
+      final key = g.trim().toLowerCase();
+      if (key.isEmpty) continue;
+      _tasteProfile.genreAffinity[key] =
+          ((_tasteProfile.genreAffinity[key] ?? 0.0) + 2.5).clamp(-10.0, 30.0);
+    }
+    for (final a in artists) {
+      final key = a.trim().toLowerCase();
+      if (key.isEmpty) continue;
+      _tasteProfile.artistAffinity[key] =
+          ((_tasteProfile.artistAffinity[key] ?? 0.0) + 3.0).clamp(-10.0, 30.0);
+    }
+    _onboardingDismissed = true;
+    notifyListeners();
+    await _persistTasteProfile();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_onboarding_dismissed', true);
+    } catch (_) {}
+  }
+
+  Future<void> dismissOnboarding() async {
+    if (_onboardingDismissed) return;
+    _onboardingDismissed = true;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_onboarding_dismissed', true);
+    } catch (_) {}
+  }
+
+  Future<void> toggleShuffle() async {
+    _shuffle = !_shuffle;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_shuffle', _shuffle);
+    } catch (_) {}
+  }
+
+  Future<void> toggleRepeat() async {
+    _repeat = !_repeat;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_repeat', _repeat);
+    } catch (_) {}
+  }
+
+  Future<void> setCrossfadeSeconds(int seconds) async {
+    _crossfadeSeconds = seconds.clamp(0, 12);
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt('pref_crossfade_seconds', _crossfadeSeconds);
+      await prefs.setBool('pref_crossfade', _crossfadeSeconds > 0);
+    } catch (_) {}
+  }
+
+  Future<void> toggleAutoplay() async {
+    _autoplayEnabled = !_autoplayEnabled;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_autoplay', _autoplayEnabled);
+    } catch (_) {}
+  }
+
+  Future<void> toggleThemeMode() async {
+    _themeMode = _themeMode == ThemeMode.dark
+        ? ThemeMode.light
+        : ThemeMode.dark;
+    themeModeNotifier.value = _themeMode;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        'pref_theme_mode',
+        _themeMode == ThemeMode.light ? 'light' : 'dark',
+      );
+    } catch (_) {}
+  }
+
+  Future<void> setPlaybackRate(double rate) async {
+    _playbackRate = rate.clamp(0.5, 2.0);
+    notifyListeners();
+    if (enableAudio) {
+      try {
+        await player.setPlaybackRate(_playbackRate);
+        await _crossfadePlayer?.setPlaybackRate(_playbackRate);
+      } catch (_) {}
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setDouble('pref_playback_rate', _playbackRate);
+    } catch (_) {}
+  }
+
+  /// Cycles A-B section loop: unset -> mark A -> mark B (loop active) -> clear.
+  /// Returns a crisp human-readable status label for immediate feedback.
+  String? toggleABLoop() {
+    if (!hasTrack) return null;
+    String status;
+    if (_loopStart == null) {
+      _loopStart = positionNotifier.value;
+      _loopEnd = null;
+      status = 'Loop start A set at ${formatDuration(_loopStart!)}';
+    } else if (_loopEnd == null) {
+      final cur = positionNotifier.value;
+      if (cur > _loopStart! + const Duration(seconds: 1)) {
+        _loopEnd = cur;
+        status =
+            'Looping ${formatDuration(_loopStart!)} to ${formatDuration(_loopEnd!)}';
+      } else {
+        _loopStart = null;
+        _loopEnd = null;
+        status = 'A-B loop cleared';
+      }
+    } else {
+      _loopStart = null;
+      _loopEnd = null;
+      status = 'A-B loop cleared';
+    }
+    notifyListeners();
+    return status;
+  }
+
+  Future<void> toggleInspector() async {
+    _showInspector = !_showInspector;
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_show_inspector', _showInspector);
+    } catch (_) {}
+  }
+
+  void setInspectorTab(int tab) {
+    final clamped = tab.clamp(0, 2);
+    if (_inspectorTab == clamped && _showInspector) return;
+    _inspectorTab = clamped;
+    _showInspector = true;
+    notifyListeners();
+  }
+
+  Future<void> _recordPlay(String key) async {
+    if (key.isEmpty || key.startsWith('STREAM:')) return;
+    _activeSignalKey = key;
+    _completionRecordedForActive = false;
+    _playCounts[key] = (_playCounts[key] ?? 0) + 1;
+    final h = DateTime.now().hour.clamp(0, 23);
+    _hourBuckets[h] = _hourBuckets[h] + 1;
+    _tasteProfile.recordPlayStart(
+      entry: key,
+      genre: trackMetadataFor(key)?.genre,
+    );
+    _invalidateCollectionCaches();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('play_counts_json', jsonEncode(_playCounts));
+      await prefs.setString(
+        'listen_hour_buckets_json',
+        jsonEncode(_hourBuckets),
+      );
+      await prefs.setString(
+        'taste_memory_json',
+        jsonEncode(_tasteProfile.toJson()),
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _flushListenSeconds() async {
+    if (_unsavedListenSeconds <= 0) return;
+    _unsavedListenSeconds = 0;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt('total_listen_seconds', _totalListenSeconds);
+    } catch (_) {}
+  }
+
+  void setSleepEndOfTrack(bool enabled) {
+    if (enabled) {
+      _sleepTimer?.cancel();
+      _sleepTimer = null;
+      _sleepSecondsLeft = 0;
+      if (enableAudio) {
+        player.setVolume(_effectiveVolume());
+      }
+    }
+    _sleepEndOfTrack = enabled;
+    notifyListeners();
+  }
+
+  void startSleepTimer(int minutes) {
+    _sleepTimer?.cancel();
+    _sleepTimer = null;
+    _sleepEndOfTrack = false;
+    _sleepSecondsLeft = minutes > 0 ? minutes * 60 : 0;
+    if (minutes <= 0 && enableAudio) {
+      player.setVolume(_effectiveVolume());
+    }
+    notifyListeners();
+    if (minutes <= 0) return;
+
+    int lastNotifiedMinutes = sleepMinutesLeft;
+    _sleepTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_disposed) {
+        _sleepTimer?.cancel();
+        _sleepTimer = null;
+        return;
+      }
+      _sleepSecondsLeft--;
+      if (_sleepSecondsLeft > 0 &&
+          _sleepSecondsLeft <= 10 &&
+          enableAudio &&
+          isPlaying &&
+          !_isMuted &&
+          !_crossfadeActive) {
+        final factor = _sleepSecondsLeft / 10.0;
+        player.setVolume((_effectiveVolume() * factor).clamp(0.0, 1.0));
+      }
+      if (_sleepSecondsLeft <= 0) {
+        _sleepTimer?.cancel();
+        _sleepTimer = null;
+        _sleepSecondsLeft = 0;
+        if (enableAudio) {
+          pausePlayback(fadeOut: false).whenComplete(() {
+            if (!_disposed) {
+              player.setVolume(_effectiveVolume());
+            }
+          });
+        }
+        notifyListeners();
+        return;
+      }
+      final currentMins = sleepMinutesLeft;
+      if (currentMins != lastNotifiedMinutes || _sleepSecondsLeft <= 10) {
+        lastNotifiedMinutes = currentMins;
+        notifyListeners();
+      }
+    });
+  }
+
+  Future<void> _addToRecentlyPlayed(String path) async {
+    if (path.startsWith('STREAM:')) return;
+    _recentlyPlayed.remove(path);
+    _recentlyPlayed.insert(0, path);
+    if (_recentlyPlayed.length > 20) {
+      _recentlyPlayed = _recentlyPlayed.sublist(0, 20);
+    }
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList('recently_played', _recentlyPlayed);
+    } catch (_) {}
+  }
+
+  Future<void> _extractPalette(String? path) async {
+    if (_disposed || path == null || path == _lastPalettePath) return;
+    _lastPalettePath = path;
+    if (path.startsWith('STREAM:')) return;
+    final imgPath = cachedArtPathFor(path);
+    if (imgPath == null || !File(imgPath).existsSync()) return;
+    try {
+      final scheme = await ColorScheme.fromImageProvider(
+        provider: ResizeImage(FileImage(File(imgPath)), width: 96, height: 96),
+        brightness: Brightness.dark,
+        dynamicSchemeVariant: DynamicSchemeVariant.vibrant,
+      );
+      if (_disposed || _lastPalettePath != path) return;
+      _artPrimary = scheme.primary;
+      _artSecondary = scheme.primaryContainer;
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _batchCancelled = true;
+    _crossfadeActive = false;
+    _flushListenSeconds();
+    for (final t in _prefsDebounceTimers.values) {
+      t.cancel();
+    }
+    _prefsDebounceTimers.clear();
+    _metadataClient?.close();
+    _metadataClient = null;
+    audioHandler?.disposeSubscriptions();
+    _stateSub?.cancel();
+    _posSub?.cancel();
+    _durSub?.cancel();
+    _completeSub?.cancel();
+    _eventErrorSub?.cancel();
+    _stallTimer?.cancel();
+    _sleepTimer?.cancel();
+    if (enableAudio) {
+      LocalStreamProxy.instance.stop();
+    }
+    lanSync.stopServer();
+    wifiJam.stop();
+    positionNotifier.dispose();
+    themeModeNotifier.dispose();
+    _player?.dispose();
+    _crossfadePlayer?.dispose();
+    super.dispose();
+  }
+}

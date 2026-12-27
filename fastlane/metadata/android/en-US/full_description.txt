@@ -1,0 +1,13 @@
+Muse is an independent, open-source, offline-first music player and playlist manager built with Flutter for Android, Linux, Windows, and macOS.
+
+Key features:
+- Zero accounts, zero ads, and zero cloud tracking
+- Muse DJ 2.0 with three studio personas (Noir, Pulse, Echo), on-device Taste Memory, Deezer + iTunes similar-artist discovery, written studio liner notes, Ask the DJ mood prompts, Discovery Dial, More/Less like this steering, and one-tap Switch Vibe
+- PIN-protected zero-install Wi-Fi Jam Session: friends on your Wi-Fi or hotspot join in any browser to upvote and request songs onto your speaker
+- Native Android 5-band Hardware Equalizer & Bass Boost (6 studio presets), streaming bitrate control (64k / 128k / High), stream volume balance, custom local folder scanning (lossless .flac / .wav plus .opus, .mp3, .m4a, .ogg), and live storage manager
+- Fast progressive audio streaming with stream-to-stream crossfade, local caching, and offline playback
+- Direct Laptop <-> Phone Wi-Fi LAN sync protected by a 6-digit pairing PIN (transfers playlists, liked songs, and offline audio files over local Wi-Fi)
+- 10-second Day-1 Taste Onboarding, curated local Studio Mixes, private on-device Muse Pulse listening insights, and shareable PNG studio cards
+- Bulk playlist import from public links, Exportify CSV files, or plain Artist - Song lists
+- Ambient Stage Visualizer, synced karaoke lyrics, interactive waveform scrubber, A-B section loop, configurable crossfade (Off to 12s), End-of-Track and fade-out sleep timer, and playback speed control (0.75x to 2.0x)
+- Obsidian Studio dark mode and Alabaster Daylight light mode calibrated for WCAG AA readability

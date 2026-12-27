@@ -1,0 +1,31 @@
+# Maintainer: Muse Contributors <https://github.com/shakeel-777/muse>
+# Update pkgver and sha256sums_x86_64 from SHA256SUMS.txt on each GitHub Release.
+pkgname=muse-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Offline-first cross-platform music studio with built-in DJ, synced lyrics, Wi-Fi Jam, and LAN sync"
+arch=('x86_64')
+url="https://github.com/shakeel-777/muse"
+license=('MIT' 'OFL-1.1')
+depends=('gtk3' 'gstreamer' 'gst-plugins-base' 'gst-plugins-good' 'gst-libav')
+optdepends=('yt-dlp: optional desktop media helper')
+provides=('muse')
+conflicts=('muse')
+source_x86_64=("${pkgname}-${pkgver}.tar.gz::https://github.com/shakeel-777/muse/releases/download/v${pkgver}/muse-linux-x64.tar.gz")
+sha256sums_x86_64=('REPLACE_WITH_SHA256_FROM_RELEASE_SHA256SUMS')
+
+package() {
+  local bundle="${srcdir}/muse-linux-x64"
+  install -dm755 "${pkgdir}/opt/muse"
+  cp -a "${bundle}/muse" "${bundle}/lib" "${bundle}/data" "${pkgdir}/opt/muse/"
+  chmod 755 "${pkgdir}/opt/muse/muse"
+
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -s /opt/muse/muse "${pkgdir}/usr/bin/muse"
+
+  install -Dm644 "${bundle}/icon.png" "${pkgdir}/usr/share/icons/hicolor/512x512/apps/io.github.shakeel777.muse.png"
+  install -Dm644 "${bundle}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${bundle}/OFL.txt" "${pkgdir}/usr/share/licenses/${pkgname}/OFL.txt"
+  install -Dm644 "${bundle}/io.github.shakeel777.muse.desktop" "${pkgdir}/usr/share/applications/io.github.shakeel777.muse.desktop"
+  sed -i 's|^Exec=.*|Exec=/usr/bin/muse|' "${pkgdir}/usr/share/applications/io.github.shakeel777.muse.desktop"
+}

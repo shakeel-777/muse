@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Muse
+GenericName=Music Studio
+Comment=Offline-first music player with synced lyrics, playlist import, and LAN sync
+Exec=muse
+Icon=io.github.shakeel777.muse
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Player;Music;
+Keywords=music;audio;player;offline;lyrics;playlist;
+StartupWMClass=io.github.shakeel777.muse
+StartupNotify=true

@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Format, Analyze & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test
+
+  build-android:
+    name: Build Android APK
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-android-apk
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 7
+
+  build-linux:
+    name: Build Linux x64
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build linux --release
+      - name: Package Linux tarball
+        run: |
+          mkdir -p dist/muse-linux-x64
+          cp -a build/linux/x64/release/bundle/. dist/muse-linux-x64/
+          cp scripts/install-linux.sh scripts/uninstall-linux.sh dist/muse-linux-x64/
+          cp packaging/linux/io.github.shakeel777.muse.desktop dist/muse-linux-x64/
+          cp fastlane/metadata/android/en-US/images/icon.png dist/muse-linux-x64/icon.png
+          cp LICENSE assets/fonts/OFL.txt dist/muse-linux-x64/
+          chmod +x dist/muse-linux-x64/muse dist/muse-linux-x64/install-linux.sh dist/muse-linux-x64/uninstall-linux.sh
+          tar -C dist -czf muse-linux-x64.tar.gz muse-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-linux-x64
+          path: muse-linux-x64.tar.gz
+          retention-days: 7
+
+  build-windows:
+    name: Build Windows x64
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - name: Package Windows portable ZIP
+        shell: pwsh
+        run: |
+          $stage = "dist/muse-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Recurse -Force "build/windows/x64/runner/Release/*" $stage
+          Copy-Item -Force "packaging/windows/README.txt" "$stage/README.txt"
+          Copy-Item -Force "LICENSE" "$stage/LICENSE"
+          Copy-Item -Force "assets/fonts/OFL.txt" "$stage/OFL.txt"
+          Compress-Archive -Path "$stage/*" -DestinationPath "muse-windows-x64-portable.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: muse-windows-x64
+          path: muse-windows-x64-portable.zip
+          retention-days: 7

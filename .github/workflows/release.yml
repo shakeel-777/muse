@@ -1,0 +1,177 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Verify Before Release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: dart format --output=none --set-exit-if-changed lib test
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test
+
+  android:
+    name: Release Android APKs
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - name: Configure release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.MUSE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.MUSE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MUSE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.MUSE_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/muse-release.jks"
+            echo "MUSE_KEYSTORE_PATH=${RUNNER_TEMP}/muse-release.jks" >> "$GITHUB_ENV"
+            echo "MUSE_REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+          else
+            echo "::error::All 4 Android release signing secrets (MUSE_KEYSTORE_BASE64, MUSE_KEYSTORE_PASSWORD, MUSE_KEY_ALIAS, MUSE_KEY_PASSWORD) are required so published APKs stay upgrade-compatible."
+            exit 1
+          fi
+      - run: flutter pub get
+      - name: Build universal and split APKs
+        env:
+          MUSE_KEYSTORE_PASSWORD: ${{ secrets.MUSE_KEYSTORE_PASSWORD }}
+          MUSE_KEY_ALIAS: ${{ secrets.MUSE_KEY_ALIAS }}
+          MUSE_KEY_PASSWORD: ${{ secrets.MUSE_KEY_PASSWORD }}
+        run: |
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk muse-android-universal.apk
+          flutter build apk --release --split-per-abi
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk muse-android-arm64-v8a.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk muse-android-armeabi-v7a.apk
+          cp build/app/outputs/flutter-apk/app-x86_64-release.apk muse-android-x86_64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: |
+            muse-android-universal.apk
+            muse-android-arm64-v8a.apk
+            muse-android-armeabi-v7a.apk
+            muse-android-x86_64.apk
+
+  linux:
+    name: Release Linux x64
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake ninja-build pkg-config \
+            libgtk-3-dev liblzma-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build linux --release
+      - name: Package Linux tarball
+        run: |
+          mkdir -p dist/muse-linux-x64
+          cp -a build/linux/x64/release/bundle/. dist/muse-linux-x64/
+          cp scripts/install-linux.sh scripts/uninstall-linux.sh dist/muse-linux-x64/
+          cp packaging/linux/io.github.shakeel777.muse.desktop dist/muse-linux-x64/
+          cp fastlane/metadata/android/en-US/images/icon.png dist/muse-linux-x64/icon.png
+          cp LICENSE assets/fonts/OFL.txt dist/muse-linux-x64/
+          chmod +x dist/muse-linux-x64/muse dist/muse-linux-x64/install-linux.sh dist/muse-linux-x64/uninstall-linux.sh
+          tar -C dist -czf muse-linux-x64.tar.gz muse-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: muse-linux-x64.tar.gz
+
+  windows:
+    name: Release Windows x64
+    needs: verify
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - name: Package Windows portable ZIP
+        shell: pwsh
+        run: |
+          $stage = "dist/muse-windows-x64"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item -Recurse -Force "build/windows/x64/runner/Release/*" $stage
+          Copy-Item -Force "packaging/windows/README.txt" "$stage/README.txt"
+          Copy-Item -Force "LICENSE" "$stage/LICENSE"
+          Copy-Item -Force "assets/fonts/OFL.txt" "$stage/OFL.txt"
+          Compress-Archive -Path "$stage/*" -DestinationPath "muse-windows-x64-portable.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: muse-windows-x64-portable.zip
+
+  publish:
+    name: Publish GitHub Release
+    needs: [android, linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: Muse ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## Downloads
+            - **Android (recommended for modern phones):** `muse-android-arm64-v8a.apk` (or `muse-android-universal.apk` if unsure)
+            - **Windows (64-bit portable):** `muse-windows-x64-portable.zip` (extract and run `muse.exe`)
+            - **Linux (64-bit):** `muse-linux-x64.tar.gz` (extract, `cd muse-linux-x64`, and run `./install-linux.sh`)
+
+            Verify downloads with `sha256sum -c SHA256SUMS.txt`.
+          files: release-files/*

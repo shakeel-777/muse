@@ -1,0 +1,6 @@
+v1.0.0 release:
+- Obsidian Studio icon, adaptive splash, and dark/light WCAG AA themes
+- Muse DJ 2.0 with Noir, Pulse, and Echo personas, Taste Memory, Ask-the-DJ, and Deezer + iTunes discovery
+- PIN-protected Wi-Fi Jam party queue and Laptop <-> Phone Wi-Fi LAN sync
+- Android 5-band Hardware EQ & Bass Boost, custom .flac/.wav folder scan, and storage manager
+- Pipelined streaming proxy, synced lyrics, 1-tap waveform scrubber, A-B loop, crossfade, and sleep timer

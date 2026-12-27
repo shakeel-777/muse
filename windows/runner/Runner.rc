@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "com.example" "\0"
-            VALUE "FileDescription", "muse" "\0"
+            VALUE "CompanyName", "Muse Contributors" "\0"
+            VALUE "FileDescription", "Muse - Offline-First Music Studio" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "muse" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 com.example. All rights reserved." "\0"
+            VALUE "InternalName", "Muse" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Muse Contributors (MIT License)." "\0"
             VALUE "OriginalFilename", "muse.exe" "\0"
-            VALUE "ProductName", "muse" "\0"
+            VALUE "ProductName", "Muse" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END
