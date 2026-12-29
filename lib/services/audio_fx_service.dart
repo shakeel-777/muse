@@ -136,6 +136,18 @@ class AudioFxService {
         );
       }
 
+      // Avoid attaching a session-0 hardware Equalizer/BassBoost DSP on cold start
+      // when the user has EQ turned off (preserves raw AudioFlinger headroom).
+      if (!savedEnabled) {
+        return state.copyWith(
+          supported: true,
+          enabled: false,
+          activePresetId: savedPreset,
+          bandLevels: savedBands,
+          bassStrength: savedBass,
+        );
+      }
+
       final info = await _channel.invokeMapMethod<String, dynamic>('getEqInfo');
       if (info == null || info['supported'] != true) {
         return state;
@@ -190,10 +202,12 @@ class AudioFxService {
 
     if (!Platform.isAndroid || !state.supported) return;
     try {
-      await _channel.invokeMethod('applyPreset', {
-        'levels': state.bandLevels,
-        'bass': state.bassStrength,
-      });
+      if (state.enabled) {
+        await _channel.invokeMethod('applyPreset', {
+          'levels': state.bandLevels,
+          'bass': state.bassStrength,
+        });
+      }
       await _channel.invokeMethod('setEqEnabled', {'enabled': state.enabled});
     } catch (_) {}
   }
@@ -220,6 +234,20 @@ class AudioFxService {
           .invokeMethod<bool>('requestNotificationPermission')
           .timeout(const Duration(seconds: 20), onTimeout: () => false);
       return granted == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Acquires/releases Android CPU PartialWakeLock + WiFiLock strictly while
+  /// audio is actively playing or buffering so screen-off playback never stalls.
+  static Future<bool> setPlaybackWakeLock(bool active) async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final ok = await _channel
+          .invokeMethod<bool>('setPlaybackWakeLock', {'active': active})
+          .timeout(const Duration(seconds: 3));
+      return ok == true;
     } catch (_) {
       return false;
     }

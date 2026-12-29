@@ -125,12 +125,16 @@ class MetadataService {
     required String key,
     required String artCacheDir,
     required Map<String, TrackMetadata> cache,
+    Set<String>? knownArtFiles,
   }) {
     if (key.isEmpty) return false;
-    final artFile = File('$artCacheDir${Platform.pathSeparator}$key.jpg');
+    final artPath = '$artCacheDir${Platform.pathSeparator}$key.jpg';
+    final hasArt = knownArtFiles != null
+        ? knownArtFiles.contains(artPath)
+        : File(artPath).existsSync();
     final existing = cache[key];
     if (existing != null) {
-      if (existing.hasMetadata && artFile.existsSync()) return false;
+      if (existing.hasMetadata && hasArt) return false;
       final age = DateTime.now().millisecondsSinceEpoch - existing.checkedAtMs;
       if (!existing.hasMetadata && age < _recheckMissMs) return false;
     }

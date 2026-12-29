@@ -7,10 +7,32 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
+final RegExp _unsafeFilenameRe = RegExp(r'[^\p{L}\p{N} \-]', unicode: true);
+final RegExp _multiSpaceRe = RegExp(r'\s{2,}');
+final RegExp _parenRe = RegExp(r'\(.*?\)');
+final RegExp _bracketRe = RegExp(r'\[.*?\]');
+final RegExp _officialVideoRe = RegExp(r'official video', caseSensitive: false);
+final RegExp _officialAudioRe = RegExp(r'official audio', caseSensitive: false);
+final RegExp _musicVideoRe = RegExp(r'music video', caseSensitive: false);
+final RegExp _audioExtRe = RegExp(
+  r'\.(m4a|mp3|webm|ogg|aac|flac|wav|opus)$',
+  caseSensitive: false,
+);
+final RegExp _nonAlphaNumRe = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
+final RegExp _artistSplitRe = RegExp(
+  r',|&|\bfeat\.?\b|\bft\.?\b',
+  caseSensitive: false,
+);
+final RegExp _edgeUnderscoreRe = RegExp(r'^_+|_+$');
+
+final Map<String, ({String title, String artist})> _splitTrackMemo = {};
+final Map<String, String> _normKeyMemo = {};
+final Map<String, String> _artKeyMemo = {};
+
 String sanitizeSongTitle(String title, String fallbackId) {
   var clean = title
-      .replaceAll(RegExp(r'[^\p{L}\p{N} \-]', unicode: true), '')
-      .replaceAll(RegExp(r'\s{2,}'), ' ')
+      .replaceAll(_unsafeFilenameRe, '')
+      .replaceAll(_multiSpaceRe, ' ')
       .trim();
   if (clean.length > 100) {
     clean = clean.substring(0, 100).trim();
@@ -19,15 +41,12 @@ String sanitizeSongTitle(String title, String fallbackId) {
 }
 
 String cleanDisplayTitle(String raw) {
-  var name = raw
-      .replaceAll(RegExp(r'\(.*?\)'), '')
-      .replaceAll(RegExp(r'\[.*?\]'), '')
-      .trim();
+  var name = raw.replaceAll(_parenRe, '').replaceAll(_bracketRe, '').trim();
   name = name
-      .replaceAll(RegExp(r'official video', caseSensitive: false), '')
-      .replaceAll(RegExp(r'official audio', caseSensitive: false), '')
-      .replaceAll(RegExp(r'music video', caseSensitive: false), '')
-      .replaceAll(RegExp(r'\s{2,}'), ' ')
+      .replaceAll(_officialVideoRe, '')
+      .replaceAll(_officialAudioRe, '')
+      .replaceAll(_musicVideoRe, '')
+      .replaceAll(_multiSpaceRe, ' ')
       .trim();
   return name.isEmpty ? raw.trim() : name;
 }
@@ -44,10 +63,7 @@ const Set<String> supportedAudioExtensions = {
 };
 
 String coverArtPathFor(String audioPath) {
-  return audioPath.replaceAll(
-    RegExp(r'\.(m4a|mp3|webm|ogg|aac|flac|wav|opus)$', caseSensitive: false),
-    '.jpg',
-  );
+  return audioPath.replaceAll(_audioExtRe, '.jpg');
 }
 
 String songDisplayName(String audioPath) {
@@ -55,53 +71,57 @@ String songDisplayName(String audioPath) {
     return audioPath.substring(6).trim();
   }
   final normalized = audioPath.replaceAll('\\', '/');
-  return normalized
-      .split('/')
-      .last
-      .replaceAll(
-        RegExp(
-          r'\.(m4a|mp3|webm|ogg|aac|flac|wav|opus)$',
-          caseSensitive: false,
-        ),
-        '',
-      );
+  return normalized.split('/').last.replaceAll(_audioExtRe, '');
 }
 
-/// Splits "Artist - Track Title" into crisp 2-line display fields.
+/// Splits "Artist - Track Title" into crisp 2-line display fields (memoized).
 ({String title, String artist}) splitTrackArtistTitle(String raw) {
+  final cached = _splitTrackMemo[raw];
+  if (cached != null) return cached;
   final display = cleanDisplayTitle(songDisplayName(raw));
   final sep = display.indexOf(' - ');
+  final ({String title, String artist}) res;
   if (sep > 0 && sep + 3 < display.length) {
     final artist = display.substring(0, sep).trim();
     final title = display.substring(sep + 3).trim();
     if (artist.isNotEmpty && title.isNotEmpty) {
-      return (title: title, artist: artist);
+      res = (title: title, artist: artist);
+    } else {
+      res = (
+        title: display.isEmpty ? songDisplayName(raw) : display,
+        artist: '',
+      );
     }
+  } else {
+    res = (title: display.isEmpty ? songDisplayName(raw) : display, artist: '');
   }
-  return (title: display.isEmpty ? songDisplayName(raw) : display, artist: '');
+  if (_splitTrackMemo.length > 1000) _splitTrackMemo.clear();
+  _splitTrackMemo[raw] = res;
+  return res;
 }
 
 /// Unicode-safe track identity normalizer preserving Latin, CJK, Hindi,
 /// Arabic, Cyrillic, and all other scripts so non-Latin tracks never collide.
 String normalizeTrackKey(String raw) {
+  final cached = _normKeyMemo[raw];
+  if (cached != null) return cached;
   final source = raw.startsWith('TITLE:')
       ? raw.substring(6)
       : songDisplayName(raw);
-  return cleanDisplayTitle(source)
+  final res = cleanDisplayTitle(source)
       .toLowerCase()
-      .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), ' ')
+      .replaceAll(_nonAlphaNumRe, ' ')
       .trim();
+  if (_normKeyMemo.length > 1000) _normKeyMemo.clear();
+  _normKeyMemo[raw] = res;
+  return res;
 }
 
 /// Extracts the normalized primary artist name from a track path or `TITLE:` entry.
 String primaryArtistKey(String entry) {
   final parsed = splitTrackArtistTitle(entry);
   if (parsed.artist.isEmpty) return '';
-  return parsed.artist
-      .split(RegExp(r',|&|\bfeat\.?\b|\bft\.?\b', caseSensitive: false))
-      .first
-      .trim()
-      .toLowerCase();
+  return parsed.artist.split(_artistSplitRe).first.trim().toLowerCase();
 }
 
 /// Canonical `TITLE:Artist - Track` formatter for streamed [Video] items.
@@ -129,18 +149,22 @@ bool constantTimeEquals(String a, String b) {
 }
 
 String artCacheKeyForQuery(String raw) {
+  final cached = _artKeyMemo[raw];
+  if (cached != null) return cached;
   final source = cleanDisplayTitle(
     raw.startsWith('TITLE:') ? raw.substring(6) : songDisplayName(raw),
   ).toLowerCase();
   var clean = source
-      .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), '_')
-      .replaceAll(RegExp(r'^_+|_+$'), '');
+      .replaceAll(_nonAlphaNumRe, '_')
+      .replaceAll(_edgeUnderscoreRe, '');
   if (clean.length > 96) {
     final hash = source.codeUnits
         .fold<int>(0, (acc, c) => (acc * 31 + c) & 0x7fffffff)
         .toRadixString(36);
     clean = '${clean.substring(0, 84)}_$hash';
   }
+  if (_artKeyMemo.length > 1000) _artKeyMemo.clear();
+  _artKeyMemo[raw] = clean;
   return clean;
 }
 
@@ -300,10 +324,15 @@ class CustomHttpClient extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) {
-    request.headers['User-Agent'] =
-        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
-        '(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36';
-    request.headers['Accept-Language'] = 'en-US,en;q=0.9';
+    // Preserve client-specific Innertube User-Agents (visionOS/androidVr/tv/ios)
+    // and only apply a default browser UA when none was set.
+    request.headers.putIfAbsent(
+      'User-Agent',
+      () =>
+          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+          '(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+    );
+    request.headers.putIfAbsent('Accept-Language', () => 'en-US,en;q=0.9');
     return _inner.send(request);
   }
 
@@ -783,6 +812,14 @@ class YouTubeService {
     _inFlightUrlResolves.removeWhere((k, _) => k.startsWith('$videoId:'));
   }
 
+  /// Drops cached IP-bound signed stream URLs (e.g. on Wi-Fi <-> cellular switch)
+  /// without deleting already-downloaded temp audio files on disk.
+  static void invalidateAllDirectStreams() {
+    _globalStreamCacheEpoch++;
+    _directUrlCache.clear();
+    _inFlightUrlResolves.clear();
+  }
+
   /// Picks the best audio stream for [quality] and platform container support.
   /// On Linux, GStreamer's `qtdemux` cannot push-seek YouTube's DASH fragmented
   /// MP4 streams over HTTP, whereas WebM/Opus (`matroskademux`) seeks accurately
@@ -944,6 +981,18 @@ class YouTubeService {
     return defaults.isNotEmpty ? defaults : audioOnly;
   }
 
+  static String? _userAgentForClient(YoutubeApiClient client) {
+    final ctx = client.payload['context'];
+    if (ctx is Map) {
+      final clientMap = ctx['client'];
+      if (clientMap is Map) {
+        final ua = clientMap['userAgent']?.toString().trim();
+        if (ua != null && ua.isNotEmpty) return ua;
+      }
+    }
+    return null;
+  }
+
   static Future<DirectStreamInfo> _fetchDirectStream(
     Video video, {
     StreamQuality quality = StreamQuality.balanced,
@@ -984,6 +1033,7 @@ class YouTubeService {
           expiresAt: expiresAt,
           totalBytes: audio.size.totalBytes,
           mimeType: audio.codec.mimeType,
+          userAgent: _userAgentForClient(client),
         );
       } catch (e) {
         lastError = e;
@@ -1095,9 +1145,12 @@ class YouTubeService {
     }
   }
 
-  static String _tempFileNameForVideo(Video video) {
+  static String tempFileNameForVideo(
+    Video video, {
+    StreamQuality quality = StreamQuality.balanced,
+  }) {
     final clean = sanitizeSongTitle(video.title, video.id.value);
-    final suffix = '_${video.id.value}';
+    final suffix = '_${video.id.value}_${quality.name}';
     final maxPrefix = 100 - suffix.length;
     final prefix = clean.length > maxPrefix
         ? clean.substring(0, maxPrefix).trim()
@@ -1106,13 +1159,16 @@ class YouTubeService {
   }
 
   /// Returns an already-cached local temp `.m4a` path if present (0ms hit), else null.
-  static Future<String?> existingCachedTempPath(Video video) async {
+  static Future<String?> existingCachedTempPath(
+    Video video, {
+    StreamQuality quality = StreamQuality.balanced,
+  }) async {
     try {
       final tempRoot = await getTemporaryDirectory();
       final cacheDirPath =
           '${tempRoot.path}${Platform.pathSeparator}muse_stream_cache';
       final keyedPath =
-          '$cacheDirPath${Platform.pathSeparator}${_tempFileNameForVideo(video)}';
+          '$cacheDirPath${Platform.pathSeparator}${tempFileNameForVideo(video, quality: quality)}';
       final kf = File(keyedPath);
       if (kf.existsSync() && kf.lengthSync() > 0) return keyedPath;
     } catch (_) {}
@@ -1121,8 +1177,12 @@ class YouTubeService {
 
   /// Streams a YouTube track into a bounded LRU temp cache using atomic `.part`
   /// writes and in-flight deduplication so background prefetch and active play
-  /// never collide or play truncated files. Cover art downloads non-blocking.
-  static Future<String> cacheStreamToTemp(Video video) async {
+  /// never collide or play truncated files. Respects [quality] so mobile fallback
+  /// caching stays fast on slow networks. Cover art downloads non-blocking.
+  static Future<String> cacheStreamToTemp(
+    Video video, {
+    StreamQuality quality = StreamQuality.balanced,
+  }) async {
     final tempRoot = await getTemporaryDirectory();
     final cacheDir = Directory(
       '${tempRoot.path}${Platform.pathSeparator}muse_stream_cache',
@@ -1130,7 +1190,7 @@ class YouTubeService {
     if (!await cacheDir.exists()) await cacheDir.create(recursive: true);
 
     final tempPath =
-        '${cacheDir.path}${Platform.pathSeparator}${_tempFileNameForVideo(video)}';
+        '${cacheDir.path}${Platform.pathSeparator}${tempFileNameForVideo(video, quality: quality)}';
     final tempFile = File(tempPath);
 
     if (tempFile.existsSync() && tempFile.lengthSync() > 0) {
@@ -1149,6 +1209,7 @@ class YouTubeService {
           video: video,
           destPath: tempPath,
           onProgress: (_) {},
+          quality: quality,
         ).then((path) {
           unawaited(downloadCoverArt(video, path));
           unawaited(_trimStreamCache(cacheDir, keepPath: path));
@@ -1202,6 +1263,7 @@ class YouTubeService {
     required Video video,
     required String destPath,
     required void Function(double) onProgress,
+    StreamQuality quality = StreamQuality.high,
   }) async {
     final partFile = File(
       '$destPath.${DateTime.now().microsecondsSinceEpoch}.part',
@@ -1237,12 +1299,13 @@ class YouTubeService {
         throw lastErr ??
             Exception('No audio streams available for this track.');
       }
-      final mp4Audio = audioOnly
-          .where((s) => s.container.name.toLowerCase() == 'mp4')
-          .toList();
-      final pool = mp4Audio.isNotEmpty ? mp4Audio : audioOnly;
-      pool.sort((a, b) => b.bitrate.compareTo(a.bitrate));
-      final audio = pool.first;
+      final audio = selectPreferredAudioStream<AudioOnlyStreamInfo>(
+        audioOnly,
+        containerOf: (s) => s.container.name,
+        bitrateKbpsOf: (s) => s.bitrate.kiloBitsPerSecond,
+        quality: quality,
+        preferWebm: false,
+      );
 
       final stream = yt.videos.streamsClient.get(audio);
       sink = partFile.openWrite();
@@ -1253,7 +1316,7 @@ class YouTubeService {
         sink.add(chunk);
         downloaded += chunk.length;
         sinceFlush += chunk.length;
-        if (sinceFlush >= 1024 * 1024) {
+        if (sinceFlush >= 512 * 1024) {
           sinceFlush = 0;
           await sink.flush();
         }
@@ -1266,6 +1329,11 @@ class YouTubeService {
       sink = null;
       if (!await partFile.exists() || await partFile.length() == 0) {
         throw Exception('Empty audio stream received.');
+      }
+      if (total > 0 && downloaded < total) {
+        throw Exception(
+          'Incomplete audio download ($downloaded/$total bytes).',
+        );
       }
       await safeReplaceFile(partFile, destPath);
       onProgress(1.0);

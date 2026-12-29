@@ -661,10 +661,12 @@ extension MuseControllerLibrary on MuseController {
     }
     _invalidateCollectionCaches();
     _notify();
-    try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList('liked_songs', _likedSongs.toList());
-    } catch (_) {}
+    _debouncePref('liked_songs', () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setStringList('liked_songs', _likedSongs.toList());
+      } catch (_) {}
+    });
   }
 
   /// Queues ALL liked songs (both downloaded local files AND TITLE: streams!).

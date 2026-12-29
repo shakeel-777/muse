@@ -12,14 +12,19 @@ import 'widgets/adaptive_shell.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
+  AudioPlayer.preparationTimeout = const Duration(seconds: 15);
+  AudioPlayer.seekingTimeout = const Duration(seconds: 6);
+
   if (Platform.isAndroid || Platform.isIOS) {
+    // MuseController owns app-level audio focus via AudioSession so Deck A and
+    // Deck B never steal focus from each other or silently pause behind Dart's back.
     final audioContext = AudioContext(
       android: const AudioContextAndroid(
         isSpeakerphoneOn: false,
         stayAwake: true,
         contentType: AndroidContentType.music,
         usageType: AndroidUsageType.media,
-        audioFocus: AndroidAudioFocus.gain,
+        audioFocus: AndroidAudioFocus.none,
       ),
     );
     await AudioPlayer.global.setAudioContext(audioContext);

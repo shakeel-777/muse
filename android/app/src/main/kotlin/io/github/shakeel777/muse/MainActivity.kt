@@ -1,31 +1,45 @@
 package io.github.shakeel777.muse
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.media.audiofx.BassBoost
 import android.media.audiofx.Equalizer
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import com.ryanheise.audioservice.AudioServiceActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.lang.ref.WeakReference
 
-class MainActivity : AudioServiceActivity() {
-    companion object {
-        private const val CHANNEL_NAME = "io.github.shakeel777.muse/native_audio"
-        private const val REQ_AUDIO_PERMISSION = 47891
-        private const val REQ_NOTIFICATION_PERMISSION = 47892
-    }
+/**
+ * Application-scoped native audio bridge so CPU/Wi-Fi wake locks and optional
+ * hardware EQ survive Activity destruction while AudioService keeps the cached
+ * FlutterEngine playing in the background.
+ */
+object MuseNativeAudioBridge {
+    private const val CHANNEL_NAME = "io.github.shakeel777.muse/native_audio"
+    const val REQ_AUDIO_PERMISSION = 47891
+    const val REQ_NOTIFICATION_PERMISSION = 47892
+
+    @Volatile
+    private var appContext: Context? = null
+    private var activityRef: WeakReference<MainActivity>? = null
 
     private var equalizer: Equalizer? = null
     private var bassBoost: BassBoost? = null
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     private var pendingAudioPermResult: MethodChannel.Result? = null
     private var pendingNotifPermResult: MethodChannel.Result? = null
 
-    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-        super.configureFlutterEngine(flutterEngine)
+    fun attach(activity: MainActivity, flutterEngine: FlutterEngine) {
+        appContext = activity.applicationContext
+        activityRef = WeakReference(activity)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL_NAME)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
@@ -33,12 +47,17 @@ class MainActivity : AudioServiceActivity() {
                     "setEqEnabled" -> {
                         val enabled = call.argument<Boolean>("enabled") ?: false
                         try {
-                            ensureEffects()
-                            equalizer?.enabled = enabled
-                            try {
-                                bassBoost?.enabled = enabled
-                            } catch (_: Throwable) {}
-                            result.success(equalizer != null)
+                            if (enabled) {
+                                ensureEffects()
+                                equalizer?.enabled = true
+                                try {
+                                    bassBoost?.enabled = true
+                                } catch (_: Throwable) {}
+                                result.success(equalizer != null)
+                            } else {
+                                releaseEffects()
+                                result.success(true)
+                            }
                         } catch (_: Throwable) {
                             result.success(false)
                         }
@@ -75,9 +94,48 @@ class MainActivity : AudioServiceActivity() {
                     }
                     "requestAudioPermission" -> handleAudioPermission(result)
                     "requestNotificationPermission" -> handleNotificationPermission(result)
+                    "setPlaybackWakeLock" -> {
+                        val active = call.argument<Boolean>("active") ?: false
+                        result.success(setPlaybackWakeLock(active))
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    fun detach(activity: MainActivity) {
+        if (activityRef?.get() === activity) {
+            activityRef = null
+            pendingAudioPermResult?.let { try { it.success(false) } catch (_: Throwable) {} }
+            pendingNotifPermResult?.let { try { it.success(false) } catch (_: Throwable) {} }
+            pendingAudioPermResult = null
+            pendingNotifPermResult = null
+        }
+        // Intentionally do NOT release cpuWakeLock, wifiLock, or active EQ here:
+        // AudioService keeps playback alive after Activity.onDestroy().
+    }
+
+    fun onRequestPermissionsResult(
+        requestCode: Int,
+        grantResults: IntArray
+    ) {
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        when (requestCode) {
+            REQ_AUDIO_PERMISSION -> {
+                val res = pendingAudioPermResult
+                pendingAudioPermResult = null
+                try {
+                    res?.success(granted)
+                } catch (_: Throwable) {}
+            }
+            REQ_NOTIFICATION_PERMISSION -> {
+                val res = pendingNotifPermResult
+                pendingNotifPermResult = null
+                try {
+                    res?.success(granted)
+                } catch (_: Throwable) {}
+            }
+        }
     }
 
     private fun ensureEffects() {
@@ -95,6 +153,19 @@ class MainActivity : AudioServiceActivity() {
                 bassBoost = null
             }
         }
+    }
+
+    private fun releaseEffects() {
+        try {
+            equalizer?.enabled = false
+            equalizer?.release()
+        } catch (_: Throwable) {}
+        try {
+            bassBoost?.enabled = false
+            bassBoost?.release()
+        } catch (_: Throwable) {}
+        equalizer = null
+        bassBoost = null
     }
 
     private fun handleGetEqInfo(result: MethodChannel.Result) {
@@ -139,13 +210,21 @@ class MainActivity : AudioServiceActivity() {
     }
 
     private fun handleAudioPermission(result: MethodChannel.Result) {
+        val ctx = appContext
         val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             Manifest.permission.READ_MEDIA_AUDIO
         } else {
             Manifest.permission.READ_EXTERNAL_STORAGE
         }
-        if (ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED) {
+        if (ctx != null &&
+            ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED
+        ) {
             result.success(true)
+            return
+        }
+        val act = activityRef?.get()
+        if (act == null || act.isFinishing || act.isDestroyed) {
+            result.success(false)
             return
         }
         pendingAudioPermResult?.let {
@@ -154,7 +233,7 @@ class MainActivity : AudioServiceActivity() {
             } catch (_: Throwable) {}
         }
         pendingAudioPermResult = result
-        ActivityCompat.requestPermissions(this, arrayOf(perm), REQ_AUDIO_PERMISSION)
+        ActivityCompat.requestPermissions(act, arrayOf(perm), REQ_AUDIO_PERMISSION)
     }
 
     private fun handleNotificationPermission(result: MethodChannel.Result) {
@@ -162,9 +241,17 @@ class MainActivity : AudioServiceActivity() {
             result.success(true)
             return
         }
+        val ctx = appContext
         val perm = Manifest.permission.POST_NOTIFICATIONS
-        if (ContextCompat.checkSelfPermission(this, perm) == PackageManager.PERMISSION_GRANTED) {
+        if (ctx != null &&
+            ContextCompat.checkSelfPermission(ctx, perm) == PackageManager.PERMISSION_GRANTED
+        ) {
             result.success(true)
+            return
+        }
+        val act = activityRef?.get()
+        if (act == null || act.isFinishing || act.isDestroyed) {
+            result.success(false)
             return
         }
         pendingNotifPermResult?.let {
@@ -173,7 +260,72 @@ class MainActivity : AudioServiceActivity() {
             } catch (_: Throwable) {}
         }
         pendingNotifPermResult = result
-        ActivityCompat.requestPermissions(this, arrayOf(perm), REQ_NOTIFICATION_PERMISSION)
+        ActivityCompat.requestPermissions(act, arrayOf(perm), REQ_NOTIFICATION_PERMISSION)
+    }
+
+    @Synchronized
+    private fun setPlaybackWakeLock(active: Boolean): Boolean {
+        val ctx = appContext ?: return false
+        if (active) {
+            var acquired = false
+            try {
+                if (cpuWakeLock == null) {
+                    val pm = ctx.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                    cpuWakeLock = pm?.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "Muse::PlaybackWakeLock"
+                    )?.apply { setReferenceCounted(false) }
+                }
+                // Refresh bounded 6-hour wake lock so screen-off streaming never sleeps
+                // while preventing unbounded drain if the process is killed externally.
+                cpuWakeLock?.let { wl ->
+                    wl.acquire(6L * 60L * 60L * 1000L)
+                    acquired = wl.isHeld
+                }
+            } catch (_: Throwable) {}
+            try {
+                if (wifiLock == null) {
+                    val wm = ctx.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wm?.createWifiLock(mode, "Muse::PlaybackWifiLock")?.apply {
+                        setReferenceCounted(false)
+                    }
+                }
+                if (wifiLock?.isHeld == false) {
+                    wifiLock?.acquire()
+                }
+            } catch (_: Throwable) {}
+            return acquired
+        } else {
+            releasePlaybackWakeLocks()
+            return true
+        }
+    }
+
+    @Synchronized
+    private fun releasePlaybackWakeLocks() {
+        try {
+            if (cpuWakeLock?.isHeld == true) {
+                cpuWakeLock?.release()
+            }
+        } catch (_: Throwable) {}
+        try {
+            if (wifiLock?.isHeld == true) {
+                wifiLock?.release()
+            }
+        } catch (_: Throwable) {}
+    }
+}
+
+class MainActivity : AudioServiceActivity() {
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        MuseNativeAudioBridge.attach(this, flutterEngine)
     }
 
     override fun onRequestPermissionsResult(
@@ -182,38 +334,11 @@ class MainActivity : AudioServiceActivity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-        when (requestCode) {
-            REQ_AUDIO_PERMISSION -> {
-                val res = pendingAudioPermResult
-                pendingAudioPermResult = null
-                try {
-                    res?.success(granted)
-                } catch (_: Throwable) {}
-            }
-            REQ_NOTIFICATION_PERMISSION -> {
-                val res = pendingNotifPermResult
-                pendingNotifPermResult = null
-                try {
-                    res?.success(granted)
-                } catch (_: Throwable) {}
-            }
-        }
+        MuseNativeAudioBridge.onRequestPermissionsResult(requestCode, grantResults)
     }
 
     override fun onDestroy() {
-        pendingAudioPermResult?.let { try { it.success(false) } catch (_: Throwable) {} }
-        pendingNotifPermResult?.let { try { it.success(false) } catch (_: Throwable) {} }
-        pendingAudioPermResult = null
-        pendingNotifPermResult = null
-        try {
-            equalizer?.release()
-        } catch (_: Throwable) {}
-        try {
-            bassBoost?.release()
-        } catch (_: Throwable) {}
-        equalizer = null
-        bassBoost = null
+        MuseNativeAudioBridge.detach(this)
         super.onDestroy()
     }
 }

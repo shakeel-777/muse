@@ -673,6 +673,16 @@ class DjService {
     final period = TasteProfile.periodKeyForHour(hour);
     final taste = tasteProfile ?? TasteProfile();
     final fetchRadio = radioFetcher ?? _defaultRadioFetcher;
+    Future<List<String>> safeFetchRadio(String q, {int limit = 10}) async {
+      try {
+        return await fetchRadio(
+          q,
+          limit: limit,
+        ).timeout(const Duration(seconds: 6));
+      } catch (_) {
+        return const [];
+      }
+    }
 
     String? genreOf(String entry) {
       final key = artCacheKeyForQuery(entry);
@@ -726,21 +736,16 @@ class DjService {
 
     List<String> rankByTaste(List<String> pool) {
       final copy = List<String>.from(pool);
-      copy.sort((a, b) {
-        final sa = taste.scoreFor(
-          entry: a,
-          playCount: playCounts[a] ?? 0,
-          genre: genreOf(a),
-          period: period,
-        );
-        final sb = taste.scoreFor(
-          entry: b,
-          playCount: playCounts[b] ?? 0,
-          genre: genreOf(b),
-          period: period,
-        );
-        return sb.compareTo(sa);
-      });
+      final scores = <String, double>{
+        for (final e in copy)
+          e: taste.scoreFor(
+            entry: e,
+            playCount: playCounts[e] ?? 0,
+            genre: genreOf(e),
+            period: period,
+          ),
+      };
+      copy.sort((a, b) => (scores[b] ?? 0.0).compareTo(scores[a] ?? 0.0));
       return copy;
     }
 
@@ -767,15 +772,13 @@ class DjService {
         familiarPool = rankByTaste(localPromptHits);
       }
       if (allowOnline && parsedPrompt.discoveryQuery != null) {
-        try {
-          final radio = await fetchRadio(
-            parsedPrompt.discoveryQuery!,
-            limit: 10,
-          );
-          discoveryPool = radio
-              .where((r) => !recentTrackKeys.contains(_normKey(r)))
-              .toList();
-        } catch (_) {}
+        final radio = await safeFetchRadio(
+          parsedPrompt.discoveryQuery!,
+          limit: 10,
+        );
+        discoveryPool = radio
+            .where((r) => !recentTrackKeys.contains(_normKey(r)))
+            .toList();
       }
     }
 
@@ -794,20 +797,31 @@ class DjService {
           final ranked = rankByTaste(collection);
           final topSlice = filterFresh(ranked.take(18).toList());
           familiarPool = List<String>.from(topSlice.take(12))..shuffle(rng);
+          if (allowOnline && collection.length < 10) {
+            final seed = topArtists.isNotEmpty
+                ? '${topArtists.first.artist} similar songs'
+                : _timeOfDayDiscoveryQuery(hour);
+            discoveryPool = await safeFetchRadio(seed, limit: 8);
+          }
           title = 'Heavy Rotation';
           break;
 
         case DjVibe.deepCuts:
-          final aged = List<String>.from(collection)
-            ..sort((a, b) {
-              final da = taste.daysSinceLastPlayed(a) ?? 999;
-              final db = taste.daysSinceLastPlayed(b) ?? 999;
-              final pa = playCounts[a] ?? 0;
-              final pb = playCounts[b] ?? 0;
-              // Favor older forgotten cuts with fewer recent spins
-              return (db - pb * 2).compareTo(da - pa * 2);
-            });
+          final aged = List<String>.from(collection);
+          final ageScores = <String, int>{
+            for (final e in aged)
+              e:
+                  (taste.daysSinceLastPlayed(e) ?? 999) -
+                  (playCounts[e] ?? 0) * 2,
+          };
+          aged.sort((a, b) => (ageScores[b] ?? 0).compareTo(ageScores[a] ?? 0));
           familiarPool = filterFresh(aged.take(22).toList())..shuffle(rng);
+          if (allowOnline && collection.length < 10) {
+            discoveryPool = await safeFetchRadio(
+              _timeOfDayDiscoveryQuery(hour),
+              limit: 8,
+            );
+          }
           title = 'Rediscover Deep Cuts';
           break;
 
@@ -820,13 +834,10 @@ class DjService {
             allowSameArtist = true;
             familiarPool = List<String>.from(chosen.tracks)..shuffle(rng);
             if (allowOnline) {
-              try {
-                final radio = await fetchRadio(
-                  '${chosen.artist} best songs',
-                  limit: 8,
-                );
-                discoveryPool = radio;
-              } catch (_) {}
+              discoveryPool = await safeFetchRadio(
+                '${chosen.artist} best songs',
+                limit: 8,
+              );
             }
             title = '${chosen.artist} Spotlight';
           }
@@ -844,8 +855,8 @@ class DjService {
                     : _timeOfDayDiscoveryQuery(hour));
           familiarPool = filterFresh(rankByTaste(collection)).take(6).toList();
           if (allowOnline) {
-            try {
-              final radio = await fetchRadio(query, limit: 10);
+            final radio = await safeFetchRadio(query, limit: 10);
+            if (radio.isNotEmpty) {
               final existing = collection.map(_normKey).toSet();
               final brandNew = <String>[];
               for (final r in radio) {
@@ -860,7 +871,7 @@ class DjService {
               title = seedArtist != null
                   ? 'Inspired by $seedArtist'
                   : 'Fresh Picks';
-            } catch (_) {}
+            }
           }
           break;
 
@@ -882,12 +893,10 @@ class DjService {
           }
           title = isChill ? _chillTitleForHour(hour) : 'High Voltage';
           if (allowOnline && discoveryLevel >= 0.25) {
-            try {
-              final q = isChill
-                  ? 'chill atmospheric indie electronic music'
-                  : 'upbeat electronic synthwave high energy music';
-              discoveryPool = await fetchRadio(q, limit: 8);
-            } catch (_) {}
+            final q = isChill
+                ? 'chill atmospheric indie electronic music'
+                : 'upbeat electronic synthwave high energy music';
+            discoveryPool = await safeFetchRadio(q, limit: 8);
           }
           break;
       }
@@ -919,14 +928,12 @@ class DjService {
       );
       title = _timeOfDaySetTitle(hour);
     } else if (tracks.isEmpty && allowOnline) {
-      try {
-        final radio = await fetchRadio(
-          _timeOfDayDiscoveryQuery(hour),
-          limit: 8,
-        );
-        tracks = radio.take(8).toList();
-        title = _timeOfDaySetTitle(hour);
-      } catch (_) {}
+      final radio = await safeFetchRadio(
+        _timeOfDayDiscoveryQuery(hour),
+        limit: 8,
+      );
+      tracks = radio.take(8).toList();
+      title = _timeOfDaySetTitle(hour);
     }
 
     if (tracks.isEmpty) return null;
@@ -1232,6 +1239,7 @@ class DjService {
     required int likedCount,
     required int playlistCount,
     String? topGenre,
+    Set<String>? knownLibraryPaths,
   }) {
     final normalizedBuckets = List<int>.generate(
       24,
@@ -1246,7 +1254,12 @@ class DjService {
 
     for (final kv in playCounts.entries) {
       if (kv.value <= 0) continue;
-      if (!kv.key.startsWith('TITLE:') && !File(kv.key).existsSync()) continue;
+      if (!kv.key.startsWith('TITLE:')) {
+        final exists = knownLibraryPaths != null
+            ? knownLibraryPaths.contains(kv.key)
+            : File(kv.key).existsSync();
+        if (!exists) continue;
+      }
       totalPlays += kv.value;
       trackRows.add((entry: kv.key, plays: kv.value));
 

@@ -64,6 +64,7 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
   Future<void> _submitPrompt(BuildContext ctx, String raw) async {
     final text = raw.trim();
     if (text.isEmpty) return;
+    FocusScope.of(ctx).unfocus();
     _promptCtrl.clear();
     final res = await widget.controller.askMuseDj(text);
     if (!ctx.mounted) return;
@@ -95,6 +96,17 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
           final isActive = controller.isDjActive && djSet != null;
           final loading = controller.djLoading;
           final persona = controller.djPersona;
+          final feedback = controller.currentDjFeedback;
+          final feedbackMsg = controller.djFeedbackBanner;
+          final liveQueue = controller.localQueue;
+          final liveIdx = controller.localQueueIndex;
+          final usingLiveQueue =
+              liveQueue.isNotEmpty &&
+              liveIdx >= 0 &&
+              liveIdx < liveQueue.length;
+          final liveDjQueue = isActive
+              ? (usingLiveQueue ? liveQueue.sublist(liveIdx) : djSet.tracks)
+              : const <String>[];
 
           return Column(
             children: [
@@ -145,6 +157,8 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
               Expanded(
                 child: ListView(
                   controller: scrollCtrl,
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: EdgeInsets.fromLTRB(
                     18,
                     14,
@@ -161,8 +175,7 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                             child: _DjPersonaCard(
                               persona: DjPersona.values[i],
                               selected: persona == DjPersona.values[i],
-                              isLive:
-                                  isActive && persona == DjPersona.values[i],
+                              isLive: false,
                               onTap: () =>
                                   controller.setDjPersona(DjPersona.values[i]),
                             ),
@@ -279,27 +292,29 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                               ),
                               if (controller.hasTrack) ...[
                                 StudioPillButton(
-                                  icon: Icons.thumb_up_alt_outlined,
-                                  label: 'More like this',
-                                  onTap: () async {
-                                    final msg = await controller.giveDjFeedback(
-                                      positive: true,
-                                    );
-                                    if (ctx.mounted) {
-                                      showMuseSnackBar(ctx, msg);
-                                    }
+                                  icon: feedback == true
+                                      ? Icons.thumb_up_alt_rounded
+                                      : Icons.thumb_up_alt_outlined,
+                                  label: feedback == true
+                                      ? 'Queued more'
+                                      : 'More like this',
+                                  active: feedback == true,
+                                  activeColor: p.tealOffline,
+                                  onTap: () {
+                                    HapticFeedback.lightImpact();
+                                    controller.giveDjFeedback(positive: true);
                                   },
                                 ),
                                 StudioPillButton(
-                                  icon: Icons.thumb_down_alt_outlined,
+                                  icon: feedback == false
+                                      ? Icons.thumb_down_alt_rounded
+                                      : Icons.thumb_down_alt_outlined,
                                   label: 'Less',
-                                  onTap: () async {
-                                    final msg = await controller.giveDjFeedback(
-                                      positive: false,
-                                    );
-                                    if (ctx.mounted) {
-                                      showMuseSnackBar(ctx, msg);
-                                    }
+                                  active: feedback == false,
+                                  activeColor: p.coralLiked,
+                                  onTap: () {
+                                    HapticFeedback.lightImpact();
+                                    controller.giveDjFeedback(positive: false);
                                   },
                                 ),
                               ],
@@ -310,6 +325,48 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                                 ),
                             ],
                           ),
+                          if (feedbackMsg != null &&
+                              feedbackMsg.isNotEmpty) ...[
+                            const SizedBox(height: 10),
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 11,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                color: p.tealOffline.withValues(
+                                  alpha: p.isDark ? 0.18 : 0.12,
+                                ),
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(
+                                  color: p.tealOffline.withValues(alpha: 0.42),
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    Icons.check_circle_rounded,
+                                    size: 15,
+                                    color: p.tealOffline,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      feedbackMsg,
+                                      maxLines: 2,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: p.ink,
+                                        fontSize: 12,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -385,15 +442,23 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                               Expanded(
                                 child: Text(
                                   'Discovery dial',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
                                   style: Theme.of(ctx).textTheme.titleMedium,
                                 ),
                               ),
-                              Text(
-                                '${_discoveryLabel(controller.djDiscoveryLevel)} (${(controller.djDiscoveryLevel * 100).round()}%)',
-                                style: TextStyle(
-                                  color: p.amberAccent,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  '${_discoveryLabel(controller.djDiscoveryLevel)} (${(controller.djDiscoveryLevel * 100).round()}%)',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.end,
+                                  style: TextStyle(
+                                    color: p.amberAccent,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
                                 ),
                               ),
                             ],
@@ -436,25 +501,66 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                           ),
                       ],
                     ),
-                    if (isActive && djSet.tracks.isNotEmpty) ...[
+                    if (isActive && liveDjQueue.isNotEmpty) ...[
                       const SizedBox(height: 22),
-                      Text(
-                        'In this set',
-                        style: Theme.of(ctx).textTheme.titleMedium,
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'In this set',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(ctx).textTheme.titleMedium,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 3,
+                              ),
+                              decoration: BoxDecoration(
+                                color: p.tealOffline.withValues(
+                                  alpha: p.isDark ? 0.18 : 0.12,
+                                ),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                'Endless · auto-refills',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: p.tealOffline,
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
                       const SizedBox(height: 8),
-                      for (int i = 0; i < djSet.tracks.length; i++)
+                      for (int i = 0; i < math.min(liveDjQueue.length, 20); i++)
                         TrackListRow(
                           controller: controller,
-                          entry: djSet.tracks[i],
+                          entry: liveDjQueue[i],
                           index: i + 1,
                           onTap: () {
-                            controller.playLocalTrack(
-                              djSet.tracks[i],
-                              queue: djSet.tracks,
-                              index: i,
-                              preserveDj: true,
-                            );
+                            if (usingLiveQueue) {
+                              if (i == 0) {
+                                controller.togglePlayPause();
+                              } else {
+                                controller.jumpToUpcomingAt(i - 1);
+                              }
+                            } else {
+                              controller.playLocalTrack(
+                                liveDjQueue[i],
+                                queue: liveDjQueue,
+                                index: i,
+                                preserveDj: true,
+                              );
+                            }
                           },
                         ),
                     ],
@@ -704,6 +810,10 @@ Future<void> showListeningPulseSheet(
         builder: (ctx, _) {
           final p = ctx.muse;
           final stats = controller.listeningStats;
+          final uniqueCollectionCount = <String>{
+            ...controller.librarySongs.map((f) => normalizeTrackKey(f.path)),
+            ...controller.likedSongs.map(normalizeTrackKey),
+          }..removeWhere((k) => k.isEmpty);
           final maxBucket = stats.hourBuckets.fold<int>(
             0,
             (m, v) => math.max(m, v),
@@ -798,7 +908,7 @@ Future<void> showListeningPulseSheet(
                         Expanded(
                           child: _PulseStatTile(
                             label: 'Collection',
-                            value: '${stats.offlineCount + stats.likedCount}',
+                            value: '${uniqueCollectionCount.length}',
                             accent: p.coralLiked,
                           ),
                         ),
@@ -818,18 +928,27 @@ Future<void> showListeningPulseSheet(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              Text(
-                                'Listening rhythm',
-                                style: Theme.of(ctx).textTheme.titleMedium,
+                              Expanded(
+                                child: Text(
+                                  'Listening rhythm',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(ctx).textTheme.titleMedium,
+                                ),
                               ),
-                              Text(
-                                stats.peakPeriodLabel,
-                                style: TextStyle(
-                                  color: p.amberAccent,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  stats.peakPeriodLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.end,
+                                  style: TextStyle(
+                                    color: p.amberAccent,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w600,
+                                  ),
                                 ),
                               ),
                             ],
@@ -963,11 +1082,14 @@ Future<void> showListeningPulseSheet(
                     if (stats.topTracks.isNotEmpty) ...[
                       const SizedBox(height: 16),
                       Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Text(
-                            'Most replayed',
-                            style: Theme.of(ctx).textTheme.titleMedium,
+                          Expanded(
+                            child: Text(
+                              'Most replayed',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(ctx).textTheme.titleMedium,
+                            ),
                           ),
                           TextButton.icon(
                             onPressed: () {

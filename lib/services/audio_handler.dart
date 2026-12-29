@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:audioplayers/audioplayers.dart';
@@ -13,29 +12,64 @@ class MyAudioHandler extends BaseAudioHandler with SeekHandler {
   DateTime _lastPosSync = DateTime.fromMillisecondsSinceEpoch(0);
 
   MyAudioHandler(this.controller) {
-    _stateSub = controller.player.onPlayerStateChanged.listen((state) {
-      final playing = state == PlayerState.playing;
-      playbackState.add(
-        playbackState.value.copyWith(
-          playing: playing,
-          updatePosition: controller.position,
-          speed: controller.playbackRate,
-          controls: [
-            MediaControl.skipToPrevious,
-            if (playing) MediaControl.pause else MediaControl.play,
-            MediaControl.skipToNext,
-          ],
-          systemActions: const {
-            MediaAction.seek,
-            MediaAction.seekForward,
-            MediaAction.seekBackward,
-          },
-          processingState: state == PlayerState.completed
+    rebindPlayer();
+  }
+
+  /// Subscribes to the currently active primary [AudioPlayer] (called at startup
+  /// and after a zero-glitch A/B crossfade deck swap).
+  void rebindPlayer() {
+    _stateSub?.cancel();
+    _stateSub = controller.player.onPlayerStateChanged.listen(_emitState);
+  }
+
+  /// Forces an immediate notification/MediaSession state refresh after async
+  /// controller transitions (buffer end, deck swap, recovery completion).
+  void syncState() {
+    _emitState(controller.player.state);
+  }
+
+  /// Updates the active lock-screen / media-notification track duration so the
+  /// Android system seekbar displays accurate length and scrubbing.
+  void updateDuration(Duration d) {
+    final current = mediaItem.value;
+    if (current == null || d <= Duration.zero || current.duration == d) return;
+    mediaItem.add(current.copyWith(duration: d));
+  }
+
+  void _emitState(PlayerState state) {
+    final transitioning =
+        controller.isBuffering ||
+        controller.isRecoveringStream ||
+        controller.isTrackTransitioning ||
+        controller.djRefilling ||
+        controller.isCrossfadeActive ||
+        (state == PlayerState.completed &&
+            !controller.sleepEndOfTrack &&
+            (controller.isDjActive || controller.hasNextTrack));
+    final playing = state == PlayerState.playing || transitioning;
+    final processing = transitioning
+        ? AudioProcessingState.buffering
+        : (state == PlayerState.completed
               ? AudioProcessingState.completed
-              : AudioProcessingState.ready,
-        ),
-      );
-    });
+              : AudioProcessingState.ready);
+    playbackState.add(
+      playbackState.value.copyWith(
+        playing: playing,
+        updatePosition: controller.position,
+        speed: controller.playbackRate,
+        controls: [
+          MediaControl.skipToPrevious,
+          if (playing) MediaControl.pause else MediaControl.play,
+          MediaControl.skipToNext,
+        ],
+        systemActions: const {
+          MediaAction.seek,
+          MediaAction.seekForward,
+          MediaAction.seekBackward,
+        },
+        processingState: processing,
+      ),
+    );
   }
 
   void syncPosition(Duration pos, {bool force = false}) {
@@ -101,37 +135,31 @@ class MyAudioHandler extends BaseAudioHandler with SeekHandler {
     mediaItem.add(
       MediaItem(id: 'search', title: 'Searching for $query...', album: 'Muse'),
     );
+    playbackState.add(
+      playbackState.value.copyWith(
+        playing: true,
+        processingState: AudioProcessingState.loading,
+      ),
+    );
 
     try {
+      final localMatch = controller.findLocalMatchForQuery(query);
+      if (localMatch != null) {
+        await controller.playLocalTrack(
+          localMatch,
+          queue: [localMatch],
+          index: 0,
+        );
+        return;
+      }
       final v = await YouTubeService.findBestTrack(query);
       if (v == null) {
         clearPlayback();
         return;
       }
-      final musicDir = await getMusicDir();
-      final clean = sanitizeSongTitle(v.title, v.id.value);
-      var path = '$musicDir${Platform.pathSeparator}$clean.m4a';
-      final file = File(path);
-
-      if (!file.existsSync() || file.lengthSync() == 0) {
-        mediaItem.add(
-          MediaItem(id: 'dl', title: 'Downloading $query...', album: 'Muse'),
-        );
-        final res = await controller.downloadVideo(v);
-        if (res.startsWith('ERROR:')) {
-          mediaItem.add(
-            const MediaItem(id: 'err', title: 'Download failed', album: 'Muse'),
-          );
-          return;
-        }
-        path = res;
-      }
-
-      await controller.playLocalTrack(path, queue: [path], index: 0);
+      await controller.playStreamTrack(v, queue: [v], index: 0);
     } catch (_) {
-      mediaItem.add(
-        const MediaItem(id: 'err', title: 'Search failed', album: 'Muse'),
-      );
+      clearPlayback();
     }
   }
 }

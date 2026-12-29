@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../services/dj_service.dart';
 import '../services/youtube_service.dart';
@@ -77,10 +78,8 @@ class _HomeScreenState extends State<HomeScreen> {
             : hasOffline
             ? controller.librarySongs.take(10).map((f) => f.path).toList()
             : likedPreview;
-        final collectionQueue =
-            activeFilter == _HomeFilter.offline || hasOffline
-            ? controller.librarySongs.map((f) => f.path).toList()
-            : controller.likedSongs.toList();
+        final isOfflineCollection =
+            activeFilter == _HomeFilter.offline || hasOffline;
 
         return Scaffold(
           backgroundColor: p.canvas,
@@ -495,9 +494,9 @@ class _HomeScreenState extends State<HomeScreen> {
                             146 +
                             (MediaQuery.textScalerOf(context)
                                         .scale(1.0)
-                                        .clamp(1.0, 1.35) -
+                                        .clamp(1.0, 1.6) -
                                     1.0) *
-                                36,
+                                48,
                         child: ListView.separated(
                           scrollDirection: Axis.horizontal,
                           padding: EdgeInsets.symmetric(horizontal: hPad),
@@ -631,7 +630,13 @@ class _HomeScreenState extends State<HomeScreen> {
                     sliver: SliverGrid(
                       gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
                         maxCrossAxisExtent: isWide ? 240 : 210,
-                        mainAxisExtent: 64,
+                        mainAxisExtent:
+                            64 +
+                            (MediaQuery.textScalerOf(context)
+                                        .scale(1.0)
+                                        .clamp(1.0, 1.6) -
+                                    1.0) *
+                                20,
                         crossAxisSpacing: 10,
                         mainAxisSpacing: 10,
                       ),
@@ -751,11 +756,18 @@ class _HomeScreenState extends State<HomeScreen> {
                           entry: entry,
                           index: i + 1,
                           showAlbumColumn: true,
-                          onTap: () => controller.playLocalTrack(
-                            entry,
-                            queue: collectionQueue,
-                            index: i,
-                          ),
+                          onTap: () {
+                            final queue = isOfflineCollection
+                                ? controller.librarySongs
+                                      .map((f) => f.path)
+                                      .toList()
+                                : controller.likedSongs.toList();
+                            controller.playLocalTrack(
+                              entry,
+                              queue: queue,
+                              index: i,
+                            );
+                          },
                         );
                       },
                     ),
@@ -781,6 +793,7 @@ class _MuseDjBanner extends StatelessWidget {
     final djSet = controller.currentDjSet;
     final isActive = controller.isDjActive && djSet != null;
     final loading = controller.djLoading;
+    final feedback = controller.currentDjFeedback;
 
     return LayoutBuilder(
       builder: (ctx, box) {
@@ -911,34 +924,40 @@ class _MuseDjBanner extends StatelessWidget {
                             tooltip: 'More like this',
                             visualDensity: VisualDensity.compact,
                             icon: Icon(
-                              Icons.thumb_up_alt_outlined,
+                              feedback == true
+                                  ? Icons.thumb_up_alt_rounded
+                                  : Icons.thumb_up_alt_outlined,
                               size: 18,
                               color: p.tealOffline,
                             ),
-                            onPressed: () async {
-                              final msg = await controller.giveDjFeedback(
-                                positive: true,
-                              );
-                              if (ctx.mounted) {
-                                showMuseSnackBar(ctx, msg);
-                              }
+                            onPressed: () {
+                              HapticFeedback.lightImpact();
+                              controller.giveDjFeedback(positive: true).then((
+                                msg,
+                              ) {
+                                if (ctx.mounted) showMuseSnackBar(ctx, msg);
+                              });
                             },
                           ),
                           IconButton(
                             tooltip: 'Less like this',
                             visualDensity: VisualDensity.compact,
                             icon: Icon(
-                              Icons.thumb_down_alt_outlined,
+                              feedback == false
+                                  ? Icons.thumb_down_alt_rounded
+                                  : Icons.thumb_down_alt_outlined,
                               size: 18,
-                              color: p.inkMuted,
+                              color: feedback == false
+                                  ? p.coralLiked
+                                  : p.inkMuted,
                             ),
-                            onPressed: () async {
-                              final msg = await controller.giveDjFeedback(
-                                positive: false,
-                              );
-                              if (ctx.mounted) {
-                                showMuseSnackBar(ctx, msg);
-                              }
+                            onPressed: () {
+                              HapticFeedback.lightImpact();
+                              controller.giveDjFeedback(positive: false).then((
+                                msg,
+                              ) {
+                                if (ctx.mounted) showMuseSnackBar(ctx, msg);
+                              });
                             },
                           ),
                         ],
@@ -955,6 +974,48 @@ class _MuseDjBanner extends StatelessWidget {
                       crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
                         actionBtn,
+                        if (isActive && controller.hasTrack) ...[
+                          StudioPillButton(
+                            icon: feedback == true
+                                ? Icons.thumb_up_alt_rounded
+                                : Icons.thumb_up_alt_outlined,
+                            label: feedback == true ? 'Liked' : 'More',
+                            active: feedback == true,
+                            activeColor: p.tealOffline,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 7,
+                            ),
+                            onTap: () {
+                              HapticFeedback.lightImpact();
+                              controller.giveDjFeedback(positive: true).then((
+                                msg,
+                              ) {
+                                if (ctx.mounted) showMuseSnackBar(ctx, msg);
+                              });
+                            },
+                          ),
+                          StudioPillButton(
+                            icon: feedback == false
+                                ? Icons.thumb_down_alt_rounded
+                                : Icons.thumb_down_alt_outlined,
+                            label: 'Less',
+                            active: feedback == false,
+                            activeColor: p.coralLiked,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 7,
+                            ),
+                            onTap: () {
+                              HapticFeedback.lightImpact();
+                              controller.giveDjFeedback(positive: false).then((
+                                msg,
+                              ) {
+                                if (ctx.mounted) showMuseSnackBar(ctx, msg);
+                              });
+                            },
+                          ),
+                        ],
                         TextButton(
                           onPressed: () => showMuseDjSheet(ctx, controller),
                           child: const Text('Pick vibe'),
@@ -1000,9 +1061,9 @@ class _DailyMixesRail extends StatelessWidget {
         SizedBox(
           height:
               206 +
-              (MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.35) -
+              (MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6) -
                       1.0) *
-                  38,
+                  48,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             padding: EdgeInsets.symmetric(horizontal: hPad),
@@ -1116,9 +1177,9 @@ class _HorizontalTrackRail extends StatelessWidget {
         SizedBox(
           height:
               206 +
-              (MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.35) -
+              (MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.6) -
                       1.0) *
-                  38,
+                  48,
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             padding: EdgeInsets.symmetric(horizontal: hPad),
@@ -1306,8 +1367,8 @@ class _QuickAccessTileState extends State<_QuickAccessTile> {
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: widget.onTap,
-          child: SizedBox(
-            height: 56,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56),
             child: Stack(
               children: [
                 Row(
@@ -1319,6 +1380,8 @@ class _QuickAccessTileState extends State<_QuickAccessTile> {
                         duration: MuseMotion.fast,
                         curve: MuseMotion.easeOut,
                         padding: EdgeInsets.only(
+                          top: 4,
+                          bottom: 4,
                           right: (widget.onQuickPlay != null && _hovered)
                               ? 46
                               : 10,

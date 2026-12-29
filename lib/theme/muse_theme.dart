@@ -482,16 +482,21 @@ void showMuseSnackBar(
   Duration duration = const Duration(seconds: 3),
 }) {
   final p = context.muse;
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      duration: duration,
-      backgroundColor: isError ? p.danger : null,
-      content: Text(
-        message,
-        style: isError
-            ? const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)
-            : null,
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        duration: duration,
+        backgroundColor: isError ? p.danger : null,
+        content: Text(
+          message,
+          style: isError
+              ? const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w600,
+                )
+              : null,
+        ),
       ),
-    ),
-  );
+    );
 }

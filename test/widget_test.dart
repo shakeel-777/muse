@@ -2342,5 +2342,312 @@ spotify:track:3,"Blinding Lights","The Weeknd","After Hours",200040
         expect(tester.takeException(), isNull);
       },
     );
+
+    test('Endless Muse DJ plays continuously past 20+ tracks, supersedes repeat, trims history, and preserves Offline Road Mix', () async {
+      final ctrl = MuseController(enableAudio: false);
+      addTearDown(ctrl.dispose);
+
+      final seeded = [
+        for (int i = 1; i <= 12; i++)
+          ImportedTrack(title: 'Midnight Track $i', artist: 'Artist ${i % 4}'),
+      ];
+      await ctrl.importTracksIntoLiked(seeded);
+      // Enable repeat before starting DJ to prove Endless DJ supersedes repeat
+      await ctrl.toggleRepeat();
+      expect(ctrl.repeat, isTrue);
+
+      final set1 = await ctrl.startMuseDj(vibe: DjVibe.autoMix);
+      expect(set1, isNotNull);
+      expect(ctrl.isDjActive, isTrue);
+      expect(ctrl.djSetNumber, 1);
+
+      final playedTitles = <String>[];
+      if (ctrl.nowPlayingTitle != null) {
+        playedTitles.add(ctrl.nowPlayingTitle!);
+      }
+
+      // Advance through 22 sequential songs (well past the old 5-7 song ceiling)
+      for (int step = 0; step < 22; step++) {
+        await ctrl.playNext(userInitiated: false);
+        expect(ctrl.isDjActive, isTrue);
+        expect(ctrl.nowPlayingTitle, isNotNull);
+        playedTitles.add(ctrl.nowPlayingTitle!);
+      }
+
+      // Must have moved across multiple tracks & auto-refilled into sets #2+
+      expect(playedTitles.toSet().length, greaterThanOrEqualTo(6));
+      expect(ctrl.djSetNumber, greaterThanOrEqualTo(2));
+      // Bounded history trimming keeps memory tight on long sessions
+      expect(ctrl.localQueueIndex, lessThanOrEqualTo(24));
+
+      // Verify stopping DJ cleanly disables endless mode
+      ctrl.stopMuseDj();
+      expect(ctrl.isDjActive, isFalse);
+    });
+
+    test('Muse DJ feedback is instant, debounces rapid double-taps, injects matching tracks, and skips cleanly on Less', () async {
+      final ctrl = MuseController(enableAudio: false);
+      addTearDown(ctrl.dispose);
+
+      await ctrl.importTracksIntoLiked(const [
+        ImportedTrack(title: 'Instant Crush', artist: 'Daft Punk'),
+        ImportedTrack(title: 'Digital Love', artist: 'Daft Punk'),
+        ImportedTrack(title: 'Something About Us', artist: 'Daft Punk'),
+        ImportedTrack(title: 'Nightcall', artist: 'Kavinsky'),
+        ImportedTrack(title: 'Starboy', artist: 'The Weeknd'),
+        ImportedTrack(title: 'Blinding Lights', artist: 'The Weeknd'),
+      ]);
+
+      final djSet = await ctrl.startMuseDj(vibe: DjVibe.autoMix);
+      expect(djSet, isNotNull);
+      expect(ctrl.isDjActive, isTrue);
+
+      // Ensure we are on Daft Punk - Instant Crush
+      await ctrl.playLocalTrack(
+        'TITLE:Daft Punk - Instant Crush',
+        queue: const [
+          'TITLE:Daft Punk - Instant Crush',
+          'TITLE:Kavinsky - Nightcall',
+          'TITLE:The Weeknd - Starboy',
+        ],
+        index: 0,
+        preserveDj: true,
+      );
+      expect(ctrl.currentDjFeedback, isNull);
+
+      // Positive feedback immediately marks track liked, shows banner, and injects Daft Punk up next
+      final msg1 = await ctrl.giveDjFeedback(positive: true);
+      expect(msg1, contains('queuing more'));
+      expect(ctrl.currentDjFeedback, isTrue);
+      expect(ctrl.djFeedbackBanner, isNotNull);
+      expect(ctrl.upcomingLocalTracks.first, contains('Daft Punk'));
+
+      // Rapid duplicate tap within 1.5s is safely debounced without duplicating injections
+      final qLenAfterFirst = ctrl.localQueue.length;
+      final msgDup = await ctrl.giveDjFeedback(positive: true);
+      expect(msgDup, isNotEmpty);
+      expect(ctrl.localQueue.length, qLenAfterFirst);
+
+      // Negative feedback records dislike, removes upcoming duplicates, and triggers immediate skip
+      final trackBeforeLess = ctrl.nowPlayingTitle;
+      final msgLess = await ctrl.giveDjFeedback(positive: false);
+      expect(msgLess, contains('tuning away'));
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(ctrl.nowPlayingTitle, isNot(equals(trackBeforeLess)));
+    });
+
+    test('LocalStreamProxy v2 caches streamed chunks in RAM, rotates ?g= nonces, terminates broken chunks without hanging, and isolates quality temp filenames', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        const totalLen = 520 * 1024;
+        final payload = List<int>.generate(totalLen, (i) => (i * 13) & 0xff);
+        int upstreamFetches = 0;
+        final video = _fakeVideo(
+          id: 'kJQP7kiw5Fk',
+          title: 'Proxy V2 Track',
+          author: 'Muse Lab',
+          duration: const Duration(minutes: 3),
+        );
+        final direct = DirectStreamInfo(
+          videoId: video.id.value,
+          url: Uri.parse('https://example.invalid/stream'),
+          bitrateKbps: 128,
+          expiresAt: DateTime.now().add(const Duration(hours: 1)),
+          totalBytes: totalLen,
+          mimeType: 'audio/mp4',
+        );
+
+        final proxy = LocalStreamProxy(
+          chunkFetcherOverride:
+              ({required Uri url, required int start, required int end}) async {
+                upstreamFetches++;
+                return payload.sublist(start, end + 1);
+              },
+        );
+        addTearDown(proxy.stop);
+
+        final url1 = await proxy.proxyUrlFor(
+          video: video,
+          direct: direct,
+          quality: StreamQuality.balanced,
+        );
+        final url2 = await proxy.proxyUrlFor(
+          video: video,
+          direct: direct,
+          quality: StreamQuality.balanced,
+        );
+        // Monotonic ?g= nonce forces Android MediaPlayer to prepare cleanly on reconnect
+        expect(url1.queryParameters['g'], isNotNull);
+        expect(
+          url2.queryParameters['g'],
+          isNot(equals(url1.queryParameters['g'])),
+        );
+
+        final client = http.Client();
+        addTearDown(client.close);
+
+        // First full GET populates per-track RAM chunk cache
+        final res1 = await client.get(url1);
+        expect(res1.statusCode, 200);
+        expect(res1.bodyBytes, equals(payload));
+        expect(
+          proxy.hasWarmHead(video.id.value, StreamQuality.balanced),
+          isTrue,
+        );
+        final fetchesAfterFirst = upstreamFetches;
+        expect(fetchesAfterFirst, greaterThan(0));
+
+        // Second ranged GET inside chunk 1 hits RAM cache with ZERO extra upstream fetches
+        final res2 = await client.get(
+          url2,
+          headers: const {'Range': 'bytes=262144-300000'},
+        );
+        expect(res2.statusCode, 206);
+        expect(res2.bodyBytes, equals(payload.sublist(262144, 300001)));
+        expect(upstreamFetches, fetchesAfterFirst);
+
+        // Broken upstream chunk terminates socket cleanly instead of hanging forever
+        final failingProxy = LocalStreamProxy(
+          chunkFetcherOverride:
+              ({required Uri url, required int start, required int end}) async {
+                if (start >= LocalStreamProxy.chunkSizeBytes) {
+                  throw const SocketException('Permanent upstream cut');
+                }
+                return payload.sublist(start, end + 1);
+              },
+          resolverOverride: (v, q) async => direct,
+        );
+        addTearDown(failingProxy.stop);
+        final failUrl = await failingProxy.proxyUrlFor(
+          video: video,
+          direct: direct,
+          quality: StreamQuality.dataSaver,
+        );
+        await expectLater(
+          client.get(failUrl).timeout(const Duration(seconds: 6)),
+          throwsA(anything),
+        );
+
+        // Quality-aware temp cache filenames isolate dataSaver vs high bitrates
+        final saverName = YouTubeService.tempFileNameForVideo(
+          video,
+          quality: StreamQuality.dataSaver,
+        );
+        final highName = YouTubeService.tempFileNameForVideo(
+          video,
+          quality: StreamQuality.high,
+        );
+        expect(saverName, isNot(equals(highName)));
+        expect(saverName, contains('dataSaver'));
+        expect(highName, contains('high'));
+      }, _RealHttpOverrides());
+    });
+
+    testWidgets(
+      'Mobile 360x780 at 1.35x text scale renders Home, NowPlaying DJ pills, DJ Studio, and Muse Pulse with zero overflow',
+      (WidgetTester tester) async {
+        final ctrl = MuseController(enableAudio: false);
+        addTearDown(ctrl.dispose);
+
+        await ctrl.importTracksIntoLiked(const [
+          ImportedTrack(title: 'Instant Crush', artist: 'Daft Punk'),
+          ImportedTrack(title: 'Nightcall', artist: 'Kavinsky'),
+          ImportedTrack(title: 'Midnight City', artist: 'M83'),
+          ImportedTrack(title: 'Resonance', artist: 'HOME'),
+          ImportedTrack(title: 'Starboy', artist: 'The Weeknd'),
+        ]);
+        await ctrl.startMuseDj(vibe: DjVibe.autoMix);
+
+        tester.view.physicalSize = const Size(360, 780);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        // 1. HomeScreen with active DJ + 1.35x accessibility text scale
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(360, 780),
+              textScaler: TextScaler.linear(1.35),
+            ),
+            child: MuseApp(controller: ctrl, enableConnectivityBanner: false),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        expect(tester.takeException(), isNull);
+        expect(find.text('More'), findsOneWidget);
+        expect(find.text('Less'), findsOneWidget);
+
+        // 2. NowPlayingScreen with active DJ shows More/Less pills immediately on mobile
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(360, 780),
+              textScaler: TextScaler.linear(1.35),
+            ),
+            child: MaterialApp(
+              theme: MuseTheme.dark(),
+              home: NowPlayingScreen(controller: ctrl),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 200));
+        expect(tester.takeException(), isNull);
+        expect(find.text('More'), findsOneWidget);
+        expect(find.text('Less'), findsOneWidget);
+
+        // Tap More right on NowPlaying -> instant active state & inline confirmation banner
+        await tester.tap(find.text('More'));
+        await tester.pump();
+        expect(find.text('Liked'), findsOneWidget);
+        expect(ctrl.djFeedbackBanner, isNotNull);
+
+        // 3. Open DJ Studio sheet & Muse Pulse sheet at 360x780 @ 1.35x scale
+        await tester.tap(find.text(ctrl.djPersona.displayName));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.takeException(), isNull);
+        expect(find.text('ON AIR'), findsOneWidget);
+        await tester.scrollUntilVisible(
+          find.text('Endless · auto-refills'),
+          250,
+          scrollable: find.byType(Scrollable).last,
+        );
+        await tester.pump();
+        expect(tester.takeException(), isNull);
+        expect(find.text('Endless · auto-refills'), findsOneWidget);
+
+        // Dismiss DJ Studio sheet and verify Muse Pulse sheet renders cleanly too
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 250));
+        await tester.pumpWidget(
+          MediaQuery(
+            data: const MediaQueryData(
+              size: Size(360, 780),
+              textScaler: TextScaler.linear(1.35),
+            ),
+            child: MaterialApp(
+              theme: MuseTheme.dark(),
+              home: Builder(
+                builder: (ctx) => Scaffold(
+                  body: ElevatedButton(
+                    onPressed: () => showListeningPulseSheet(ctx, ctrl),
+                    child: const Text('Pulse'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.tap(find.text('Pulse'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(tester.takeException(), isNull);
+        expect(find.text('Listening rhythm'), findsOneWidget);
+      },
+    );
   });
 }

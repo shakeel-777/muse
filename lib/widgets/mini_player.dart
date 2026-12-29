@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'dart:ui';
 
 import 'package:flutter/material.dart';
@@ -65,22 +66,38 @@ class MiniPlayer extends StatelessWidget {
                 children: [
                   Positioned.fill(
                     child: RepaintBoundary(
-                      child: BackdropFilter(
-                        filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
-                        child: DecoratedBox(
-                          decoration: BoxDecoration(
-                            color: Color.lerp(
-                              p.surfaceElevated,
-                              controller.artPrimary,
-                              p.isDark ? 0.14 : 0.08,
-                            )!.withValues(alpha: p.isDark ? 0.90 : 0.94),
-                            borderRadius: BorderRadius.circular(
-                              MuseRadius.pane,
+                      child: Platform.isAndroid
+                          // Skip expensive full-frame BackdropFilter saveLayer on Android
+                          // to keep list scrolling locked at 60/120fps on mid-range GPUs.
+                          ? DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: Color.lerp(
+                                  p.surfaceElevated,
+                                  controller.artPrimary,
+                                  p.isDark ? 0.16 : 0.08,
+                                )!.withValues(alpha: p.isDark ? 0.96 : 0.98),
+                                borderRadius: BorderRadius.circular(
+                                  MuseRadius.pane,
+                                ),
+                                border: Border.all(color: p.bezelHighlight),
+                              ),
+                            )
+                          : BackdropFilter(
+                              filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: Color.lerp(
+                                    p.surfaceElevated,
+                                    controller.artPrimary,
+                                    p.isDark ? 0.14 : 0.08,
+                                  )!.withValues(alpha: p.isDark ? 0.90 : 0.94),
+                                  borderRadius: BorderRadius.circular(
+                                    MuseRadius.pane,
+                                  ),
+                                  border: Border.all(color: p.bezelHighlight),
+                                ),
+                              ),
                             ),
-                            border: Border.all(color: p.bezelHighlight),
-                          ),
-                        ),
-                      ),
                     ),
                   ),
                   Column(
@@ -162,7 +179,11 @@ class MiniPlayer extends StatelessWidget {
                                       ],
                                       Expanded(
                                         child: Text(
-                                          controller.isBuffering
+                                          controller.waitingForNetwork
+                                              ? 'Waiting for network...'
+                                              : controller.isRecoveringStream
+                                              ? 'Reconnecting...'
+                                              : controller.isBuffering
                                               ? 'Buffering...'
                                               : (parsed.artist.isNotEmpty
                                                     ? parsed.artist
@@ -176,7 +197,12 @@ class MiniPlayer extends StatelessWidget {
                                               .bodySmall
                                               ?.copyWith(
                                                 fontSize: 11.5,
-                                                color: controller.isBuffering
+                                                color:
+                                                    (controller.isBuffering ||
+                                                        controller
+                                                            .isRecoveringStream ||
+                                                        controller
+                                                            .waitingForNetwork)
                                                     ? p.cobaltStream
                                                     : p.inkMuted,
                                               ),
@@ -207,14 +233,19 @@ class MiniPlayer extends StatelessWidget {
                               onPressed: controller.toggleLikeCurrent,
                             ),
                             SizedBox(
-                              width: 42,
-                              height: 42,
+                              width: 44,
+                              height: 44,
                               child: AnimatedSwitcher(
                                 duration: MuseMotion.fast,
                                 child: controller.isBuffering
-                                    ? Center(
+                                    ? IconButton(
                                         key: const ValueKey('buf'),
-                                        child: SizedBox(
+                                        tooltip: 'Cancel buffering',
+                                        constraints: const BoxConstraints(
+                                          minWidth: 44,
+                                          minHeight: 44,
+                                        ),
+                                        icon: SizedBox(
                                           width: 20,
                                           height: 20,
                                           child: CircularProgressIndicator(
@@ -222,6 +253,7 @@ class MiniPlayer extends StatelessWidget {
                                             color: p.amberAccent,
                                           ),
                                         ),
+                                        onPressed: controller.togglePlayPause,
                                       )
                                     : IconButton(
                                         key: ValueKey(
@@ -229,8 +261,8 @@ class MiniPlayer extends StatelessWidget {
                                         ),
                                         tooltip: isPlaying ? 'Pause' : 'Play',
                                         constraints: const BoxConstraints(
-                                          minWidth: 42,
-                                          minHeight: 42,
+                                          minWidth: 44,
+                                          minHeight: 44,
                                         ),
                                         icon: Icon(
                                           isPlaying

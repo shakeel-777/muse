@@ -291,6 +291,7 @@ class _SearchScreenState extends State<SearchScreen> {
         final artists = widget.controller.topArtists.take(10).toList();
 
         return ListView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           padding: EdgeInsets.fromLTRB(hPad, 8, hPad, 28),
           children: [
             if (_history.isNotEmpty) ...[
@@ -360,7 +361,7 @@ class _SearchScreenState extends State<SearchScreen> {
                   itemCount: _browseMoods.length,
                   gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                     crossAxisCount: cols,
-                    mainAxisExtent: 78,
+                    mainAxisExtent: 88,
                     crossAxisSpacing: 10,
                     mainAxisSpacing: 10,
                   ),
@@ -497,6 +498,7 @@ class _SearchScreenState extends State<SearchScreen> {
         }
 
         return ListView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           padding: EdgeInsets.fromLTRB(hPad, 6, hPad, 24),
           children: [
             if (isImportLink) ...[
@@ -572,32 +574,14 @@ class _SearchScreenState extends State<SearchScreen> {
               for (int i = 0; i < _results.length; i++)
                 _buildYouTubeResultRow(context, _results[i], i),
             ] else if (_loading)
-              for (int i = 0; i < 4; i++)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Row(
-                    children: [
-                      const StudioSkeletonBox(width: 46, height: 46, radius: 6),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            StudioSkeletonBox(
-                              width: 140.0 + (i % 3) * 32.0,
-                              height: 13,
-                            ),
-                            const SizedBox(height: 6),
-                            StudioSkeletonBox(
-                              width: 90.0 + (i % 2) * 28.0,
-                              height: 11,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                )
+              const TrackListSkeleton(
+                padding: EdgeInsets.zero,
+                itemCount: 4,
+                artSize: 46,
+                artRadius: 6,
+                shrinkWrap: true,
+                physics: NeverScrollableScrollPhysics(),
+              )
             else if (_error != null)
               Padding(
                 padding: const EdgeInsets.only(top: 12),
@@ -702,7 +686,7 @@ class _SearchScreenState extends State<SearchScreen> {
     final p = ctx.muse;
     final compact = MediaQuery.sizeOf(ctx).width < 600;
     final id = v.id.value;
-    final prog = widget.controller.downloadProgress[id];
+    final prog = widget.controller.downloadProgressFor(id);
     final isDownloading = prog != null && prog < 1.0;
     final isDownloaded =
         (prog != null && prog >= 1.0) || widget.controller.isVideoDownloaded(v);
@@ -711,7 +695,7 @@ class _SearchScreenState extends State<SearchScreen> {
     final entryKey = isDownloaded
         ? widget.controller.localPathForVideo(v)
         : formatVideoTitleEntry(v);
-    final isLiked = widget.controller.likedSongs.contains(entryKey);
+    final isLiked = widget.controller.isLiked(entryKey);
 
     return Material(
       color: isCurrent
@@ -830,14 +814,17 @@ class _SearchScreenState extends State<SearchScreen> {
                   ),
                 )
               else if (isDownloaded)
-                Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Tooltip(
-                    message: 'Saved offline',
-                    child: Icon(
-                      Icons.check_circle_rounded,
-                      color: p.tealOffline,
-                      size: 20,
+                SizedBox(
+                  width: compact ? 44 : 36,
+                  height: compact ? 44 : 36,
+                  child: Center(
+                    child: Tooltip(
+                      message: 'Saved offline',
+                      child: Icon(
+                        Icons.check_circle_rounded,
+                        color: p.tealOffline,
+                        size: 20,
+                      ),
                     ),
                   ),
                 )

@@ -33,11 +33,11 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
   bool _previewLoading = false;
   LyricsResult _previewLyrics = const LyricsResult();
   String? _loadedPreviewFor;
-  int _previewLineIdx = -1;
+  final ValueNotifier<int> _previewLineIdxNotifier = ValueNotifier(-1);
   String _previewPlainLine = '';
 
-  double _dismissDragDy = 0;
-  bool _draggingDismiss = false;
+  final ValueNotifier<({double dy, bool dragging})> _dismissDragNotifier =
+      ValueNotifier((dy: 0.0, dragging: false));
 
   @override
   void initState() {
@@ -61,6 +61,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
   void dispose() {
     widget.controller.removeListener(_onControllerChanged);
     widget.controller.positionNotifier.removeListener(_onPositionChanged);
+    _previewLineIdxNotifier.dispose();
+    _dismissDragNotifier.dispose();
     super.dispose();
   }
 
@@ -70,11 +72,11 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
     final title = widget.controller.nowPlayingTitle;
     if (title == null || title.isEmpty) {
       if (_loadedPreviewFor != null) {
+        _previewLineIdxNotifier.value = -1;
         setState(() {
           _loadedPreviewFor = null;
           _previewLoading = false;
           _previewLyrics = const LyricsResult();
-          _previewLineIdx = -1;
           _previewPlainLine = '';
         });
       }
@@ -89,8 +91,8 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
     if (!mounted || !_previewLyrics.hasSynced) return;
     if (MediaQuery.sizeOf(context).width >= 840 || _mobileShowLyrics) return;
     final idx = _computePreviewLineIndex(_previewLyrics);
-    if (idx != _previewLineIdx) {
-      setState(() => _previewLineIdx = idx);
+    if (idx != _previewLineIdxNotifier.value) {
+      _previewLineIdxNotifier.value = idx;
     }
   }
 
@@ -103,10 +105,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
       return;
     }
     if (mounted) {
+      _previewLineIdxNotifier.value = -1;
       setState(() {
         _previewLoading = true;
         _previewLyrics = const LyricsResult();
-        _previewLineIdx = -1;
         _previewPlainLine = '';
       });
     }
@@ -124,10 +126,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                 orElse: () => 'View lyrics',
               )
         : '';
+    _previewLineIdxNotifier.value = res.hasSynced
+        ? _computePreviewLineIndex(res)
+        : -1;
     setState(() {
       _previewLyrics = res;
       _previewLoading = false;
-      _previewLineIdx = res.hasSynced ? _computePreviewLineIndex(res) : -1;
       _previewPlainLine = plainLine;
     });
   }
@@ -562,51 +566,47 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
     final rawTitle = c.nowPlayingTitle ?? 'Nothing playing';
     if (_mobileShowLyrics) _mountedMobileLyrics = true;
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final feedbackBanner = c.djFeedbackBanner;
 
-    return GestureDetector(
-      onVerticalDragStart: (_) {
-        if (!_mobileShowLyrics) {
-          setState(() {
-            _draggingDismiss = true;
-            _dismissDragDy = 0;
-          });
-        }
-      },
-      onVerticalDragUpdate: (details) {
-        if (_mobileShowLyrics) return;
-        final next = (_dismissDragDy + (details.primaryDelta ?? 0)).clamp(
-          0.0,
-          320.0,
-        );
-        setState(() => _dismissDragDy = next);
-      },
-      onVerticalDragEnd: (details) {
-        if (_mobileShowLyrics) return;
-        final vy = details.primaryVelocity ?? 0;
-        if (vy > 420 || _dismissDragDy > 110) {
-          Navigator.of(context).pop();
-        } else {
-          setState(() {
-            _draggingDismiss = false;
-            _dismissDragDy = 0;
-          });
-        }
-      },
-      onVerticalDragCancel: () {
-        if (_dismissDragDy != 0 || _draggingDismiss) {
-          setState(() {
-            _draggingDismiss = false;
-            _dismissDragDy = 0;
-          });
-        }
-      },
-      child: TweenAnimationBuilder<double>(
-        tween: Tween<double>(end: _dismissDragDy),
-        duration: (_draggingDismiss || reduceMotion)
+    void onDragStart(DragStartDetails _) {
+      if (!_mobileShowLyrics) {
+        _dismissDragNotifier.value = (dy: 0.0, dragging: true);
+      }
+    }
+
+    void onDragUpdate(DragUpdateDetails details) {
+      if (_mobileShowLyrics) return;
+      final cur = _dismissDragNotifier.value.dy;
+      final next = (cur + (details.primaryDelta ?? 0)).clamp(0.0, 320.0);
+      _dismissDragNotifier.value = (dy: next, dragging: true);
+    }
+
+    void onDragEnd(DragEndDetails details) {
+      if (_mobileShowLyrics) return;
+      final vy = details.primaryVelocity ?? 0;
+      if (vy > 420 || _dismissDragNotifier.value.dy > 110) {
+        Navigator.of(context).pop();
+      } else {
+        _dismissDragNotifier.value = (dy: 0.0, dragging: false);
+      }
+    }
+
+    void onDragCancel() {
+      if (_dismissDragNotifier.value.dy != 0 ||
+          _dismissDragNotifier.value.dragging) {
+        _dismissDragNotifier.value = (dy: 0.0, dragging: false);
+      }
+    }
+
+    return ValueListenableBuilder<({double dy, bool dragging})>(
+      valueListenable: _dismissDragNotifier,
+      builder: (_, drag, child) => TweenAnimationBuilder<double>(
+        tween: Tween<double>(end: drag.dy),
+        duration: (drag.dragging || reduceMotion)
             ? Duration.zero
             : MuseMotion.medium,
         curve: MuseMotion.easeOut,
-        builder: (_, dy, child) {
+        builder: (_, dy, inner) {
           final dragRatio = (dy / 260).clamp(0.0, 1.0);
           final dragScale = 1.0 - (dragRatio * 0.06);
           return Transform.translate(
@@ -617,99 +617,111 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                 borderRadius: BorderRadius.vertical(
                   top: Radius.circular(dragRatio * 28),
                 ),
-                child: child,
+                child: inner,
               ),
             ),
           );
         },
-        child: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
-              child: SizedBox(
-                height: 44,
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: IconButton(
-                        tooltip: 'Close',
-                        icon: Icon(
-                          Icons.keyboard_arrow_down_rounded,
-                          color: p.ink,
-                          size: 30,
+        child: child,
+      ),
+      child: Column(
+        children: [
+          // Scope vertical dismiss gesture strictly to header + artwork stage
+          // so dragging the waveform scrubber or horizontal pills never conflicts.
+          GestureDetector(
+            behavior: HitTestBehavior.translucent,
+            onVerticalDragStart: onDragStart,
+            onVerticalDragUpdate: onDragUpdate,
+            onVerticalDragEnd: onDragEnd,
+            onVerticalDragCancel: onDragCancel,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(6, 6, 6, 4),
+              child: Row(
+                children: [
+                  IconButton(
+                    tooltip: 'Close',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      Icons.keyboard_arrow_down_rounded,
+                      color: p.ink,
+                      size: 30,
+                    ),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                  Expanded(
+                    child: Center(
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Container(
+                          padding: const EdgeInsets.all(3),
+                          decoration: BoxDecoration(
+                            color: p.surface.withValues(alpha: 0.72),
+                            borderRadius: BorderRadius.circular(999),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _StageTabPill(
+                                label: 'Stage',
+                                selected: !_mobileShowLyrics,
+                                compact: true,
+                                onTap: () =>
+                                    setState(() => _mobileShowLyrics = false),
+                              ),
+                              const SizedBox(width: 2),
+                              _StageTabPill(
+                                label: 'Lyrics',
+                                selected: _mobileShowLyrics,
+                                compact: true,
+                                onTap: () =>
+                                    setState(() => _mobileShowLyrics = true),
+                              ),
+                            ],
+                          ),
                         ),
-                        onPressed: () => Navigator.of(context).pop(),
                       ),
                     ),
-                    Container(
-                      padding: const EdgeInsets.all(3),
-                      decoration: BoxDecoration(
-                        color: p.surface.withValues(alpha: 0.72),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          _StageTabPill(
-                            label: 'Stage',
-                            selected: !_mobileShowLyrics,
-                            compact: true,
-                            onTap: () =>
-                                setState(() => _mobileShowLyrics = false),
-                          ),
-                          const SizedBox(width: 2),
-                          _StageTabPill(
-                            label: 'Lyrics',
-                            selected: _mobileShowLyrics,
-                            compact: true,
-                            onTap: () =>
-                                setState(() => _mobileShowLyrics = true),
-                          ),
-                        ],
-                      ),
+                  ),
+                  IconButton(
+                    tooltip: 'Similar radio',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      Icons.radio_rounded,
+                      color: c.hasTrack
+                          ? p.ink
+                          : p.inkMuted.withValues(alpha: 0.4),
+                      size: 21,
                     ),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: 'Similar radio',
-                            icon: Icon(
-                              Icons.radio_rounded,
-                              color: c.hasTrack
-                                  ? p.ink
-                                  : p.inkMuted.withValues(alpha: 0.4),
-                              size: 22,
-                            ),
-                            onPressed: c.hasTrack
-                                ? () => showRadioSheet(context, c, rawTitle)
-                                : null,
-                          ),
-                          IconButton(
-                            tooltip: 'Up next queue',
-                            icon: Icon(
-                              Icons.queue_music_rounded,
-                              color: p.ink,
-                              size: 22,
-                            ),
-                            onPressed: () => showUpNextSheet(context, c),
-                          ),
-                        ],
-                      ),
+                    onPressed: c.hasTrack
+                        ? () => showRadioSheet(context, c, rawTitle)
+                        : null,
+                  ),
+                  IconButton(
+                    tooltip: 'Up next queue',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(
+                      Icons.queue_music_rounded,
+                      color: p.ink,
+                      size: 21,
                     ),
-                  ],
-                ),
+                    onPressed: () => showUpNextSheet(context, c),
+                  ),
+                ],
               ),
             ),
+          ),
 
-            Expanded(
-              child: IndexedStack(
-                index: _mobileShowLyrics ? 1 : 0,
-                children: [
-                  LayoutBuilder(
+          Expanded(
+            child: IndexedStack(
+              index: _mobileShowLyrics ? 1 : 0,
+              children: [
+                GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onVerticalDragStart: onDragStart,
+                  onVerticalDragUpdate: onDragUpdate,
+                  onVerticalDragEnd: onDragEnd,
+                  onVerticalDragCancel: onDragCancel,
+                  child: LayoutBuilder(
                     builder: (ctx, box) {
                       final showLyricPreview = box.maxHeight >= 210;
                       final reservedH = showLyricPreview ? 104.0 : 20.0;
@@ -731,133 +743,205 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                       );
                     },
                   ),
-                  _mountedMobileLyrics
-                      ? Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 14),
-                          child: Container(
-                            decoration: BoxDecoration(
-                              color: p.canvas.withValues(
-                                alpha: p.isDark ? 0.68 : 0.80,
-                              ),
-                              borderRadius: BorderRadius.circular(
-                                MuseRadius.card,
-                              ),
+                ),
+                _mountedMobileLyrics
+                    ? Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                        child: Container(
+                          decoration: BoxDecoration(
+                            color: p.canvas.withValues(
+                              alpha: p.isDark ? 0.68 : 0.80,
                             ),
-                            clipBehavior: Clip.antiAlias,
-                            child: SyncedLyricsView(
-                              controller: c,
-                              compact: true,
+                            borderRadius: BorderRadius.circular(
+                              MuseRadius.card,
                             ),
                           ),
-                        )
-                      : const SizedBox.shrink(),
-                ],
-              ),
+                          clipBehavior: Clip.antiAlias,
+                          child: SyncedLyricsView(controller: c, compact: true),
+                        ),
+                      )
+                    : const SizedBox.shrink(),
+              ],
             ),
+          ),
 
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _buildTrackHeaderRow(context, c, rawTitle),
-                  const SizedBox(height: 10),
-                  _buildWaveformAndTransport(context, c, compact: true),
-                  const SizedBox(height: 8),
-                  SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildTrackHeaderRow(context, c, rawTitle),
+                const SizedBox(height: 10),
+                _buildWaveformAndTransport(context, c, compact: true),
+                if (feedbackBanner != null && feedbackBanner.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.tealOffline.withValues(
+                        alpha: p.isDark ? 0.20 : 0.12,
+                      ),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: p.tealOffline.withValues(alpha: 0.42),
+                      ),
+                    ),
+                    child: Text(
+                      feedbackBanner,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: p.ink,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (c.isDjActive) ...[
                         StudioPillButton(
-                          icon: Icons.speed_rounded,
-                          label: '${c.playbackRate}x',
-                          active: c.playbackRate != 1.0,
+                          icon: Icons.graphic_eq_rounded,
+                          label: c.djPersona.displayName,
+                          active: true,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 11,
                             vertical: 7,
                           ),
-                          onTap: () => showPlaybackSpeedSheet(context, c),
+                          onTap: () => showMuseDjSheet(context, c),
                         ),
                         const SizedBox(width: 6),
-                        ABLoopPillButton(controller: c),
-                        const SizedBox(width: 6),
                         StudioPillButton(
-                          icon: Icons.bedtime_outlined,
-                          label: c.sleepEndOfTrack
-                              ? 'End'
-                              : (c.sleepMinutesLeft > 0
-                                    ? '${c.sleepMinutesLeft}m'
-                                    : 'Sleep'),
-                          active: c.hasSleepTimer,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 11,
-                            vertical: 7,
-                          ),
-                          onTap: () => showSleepTimerSheet(context, c),
-                        ),
-                        const SizedBox(width: 6),
-                        if (c.isDjActive) ...[
-                          StudioPillButton(
-                            icon: Icons.auto_awesome_rounded,
-                            label: c.djLoading ? 'Mixing' : 'Switch DJ',
-                            active: true,
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 11,
-                              vertical: 7,
-                            ),
-                            onTap: c.djLoading
-                                ? null
-                                : () => triggerMuseDjWithFeedback(context, c),
-                          ),
-                          const SizedBox(width: 6),
-                        ],
-                        StudioPillButton(
-                          icon: Icons.waves_rounded,
-                          label: c.crossfadeEnabled
-                              ? 'Fade ${c.crossfadeSeconds}s'
-                              : 'No fade',
-                          active: c.crossfadeEnabled,
+                          icon: c.currentDjFeedback == true
+                              ? Icons.thumb_up_alt_rounded
+                              : Icons.thumb_up_alt_outlined,
+                          label: c.currentDjFeedback == true ? 'Liked' : 'More',
+                          active: c.currentDjFeedback == true,
                           activeColor: p.tealOffline,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 11,
                             vertical: 7,
                           ),
-                          onTap: () => showCrossfadeSheet(context, c),
+                          onTap: () {
+                            HapticFeedback.lightImpact();
+                            c.giveDjFeedback(positive: true);
+                          },
                         ),
                         const SizedBox(width: 6),
                         StudioPillButton(
-                          icon: Icons.ios_share_rounded,
-                          label: 'Share',
+                          icon: c.currentDjFeedback == false
+                              ? Icons.thumb_down_alt_rounded
+                              : Icons.thumb_down_alt_outlined,
+                          label: 'Less',
+                          active: c.currentDjFeedback == false,
+                          activeColor: p.coralLiked,
                           padding: const EdgeInsets.symmetric(
                             horizontal: 11,
                             vertical: 7,
                           ),
-                          onTap: c.hasTrack
-                              ? () {
-                                  final idx = _currentPreviewLineIndex;
-                                  final line =
-                                      (_previewLyrics.hasSynced &&
-                                          idx >= 0 &&
-                                          idx < _previewLyrics.synced.length)
-                                      ? _previewLyrics.synced[idx].text
-                                      : null;
-                                  showShareTrackCardSheet(
-                                    context,
-                                    c,
-                                    lyricLine: line,
-                                  );
-                                }
-                              : null,
+                          onTap: () {
+                            HapticFeedback.lightImpact();
+                            c.giveDjFeedback(positive: false);
+                          },
                         ),
+                        const SizedBox(width: 6),
+                        StudioPillButton(
+                          icon: Icons.auto_awesome_rounded,
+                          label: c.djLoading ? 'Mixing' : 'Switch DJ',
+                          active: true,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 7,
+                          ),
+                          onTap: c.djLoading
+                              ? null
+                              : () => triggerMuseDjWithFeedback(context, c),
+                        ),
+                        const SizedBox(width: 6),
                       ],
-                    ),
+                      StudioPillButton(
+                        icon: Icons.speed_rounded,
+                        label: '${c.playbackRate}x',
+                        active: c.playbackRate != 1.0,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 7,
+                        ),
+                        onTap: () => showPlaybackSpeedSheet(context, c),
+                      ),
+                      const SizedBox(width: 6),
+                      ABLoopPillButton(controller: c),
+                      const SizedBox(width: 6),
+                      StudioPillButton(
+                        icon: Icons.bedtime_outlined,
+                        label: c.sleepEndOfTrack
+                            ? 'End'
+                            : (c.sleepMinutesLeft > 0
+                                  ? '${c.sleepMinutesLeft}m'
+                                  : 'Sleep'),
+                        active: c.hasSleepTimer,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 7,
+                        ),
+                        onTap: () => showSleepTimerSheet(context, c),
+                      ),
+                      const SizedBox(width: 6),
+                      StudioPillButton(
+                        icon: Icons.waves_rounded,
+                        label: c.crossfadeEnabled
+                            ? 'Fade ${c.crossfadeSeconds}s'
+                            : 'No fade',
+                        active: c.crossfadeEnabled,
+                        activeColor: p.tealOffline,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 7,
+                        ),
+                        onTap: () => showCrossfadeSheet(context, c),
+                      ),
+                      const SizedBox(width: 6),
+                      StudioPillButton(
+                        icon: Icons.ios_share_rounded,
+                        label: 'Share',
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 7,
+                        ),
+                        onTap: c.hasTrack
+                            ? () {
+                                final idx = _currentPreviewLineIndex;
+                                final line =
+                                    (_previewLyrics.hasSynced &&
+                                        idx >= 0 &&
+                                        idx < _previewLyrics.synced.length)
+                                    ? _previewLyrics.synced[idx].text
+                                    : null;
+                                showShareTrackCardSheet(
+                                  context,
+                                  c,
+                                  lyricLine: line,
+                                );
+                              }
+                            : null,
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -920,52 +1004,55 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
 
   Widget _buildCompactLyricPreview(BuildContext context, MuseController c) {
     final p = context.muse;
-    String preview;
-    if (_previewLoading) {
-      preview = 'Loading lyrics...';
-    } else if (_previewLyrics.hasSynced) {
-      final idx = _previewLineIdx < 0
-          ? _currentPreviewLineIndex
-          : _previewLineIdx;
-      preview = (idx >= 0 && idx < _previewLyrics.synced.length)
-          ? _previewLyrics.synced[idx].text
-          : '';
-      if (preview.isEmpty) preview = 'Instrumental break';
-    } else if (_previewPlainLine.isNotEmpty) {
-      preview = _previewPlainLine;
-    } else {
-      preview = 'Tap to open lyrics';
-    }
+    return ValueListenableBuilder<int>(
+      valueListenable: _previewLineIdxNotifier,
+      builder: (_, lineIdx, _) {
+        String preview;
+        if (_previewLoading) {
+          preview = 'Loading lyrics...';
+        } else if (_previewLyrics.hasSynced) {
+          final idx = lineIdx < 0 ? _currentPreviewLineIndex : lineIdx;
+          preview = (idx >= 0 && idx < _previewLyrics.synced.length)
+              ? _previewLyrics.synced[idx].text
+              : '';
+          if (preview.isEmpty) preview = 'Instrumental break';
+        } else if (_previewPlainLine.isNotEmpty) {
+          preview = _previewPlainLine;
+        } else {
+          preview = 'Tap to open lyrics';
+        }
 
-    return ScaleOnPress(
-      onTap: () => setState(() => _mobileShowLyrics = true),
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
-        decoration: BoxDecoration(
-          color: p.surface.withValues(alpha: p.isDark ? 0.65 : 0.80),
-          borderRadius: BorderRadius.circular(MuseRadius.pane),
-        ),
-        child: Row(
-          children: [
-            Icon(Icons.lyrics_outlined, size: 17, color: p.amberAccent),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                preview,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  color: p.ink,
-                  fontSize: 13.5,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
+        return ScaleOnPress(
+          onTap: () => setState(() => _mobileShowLyrics = true),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+            decoration: BoxDecoration(
+              color: p.surface.withValues(alpha: p.isDark ? 0.65 : 0.80),
+              borderRadius: BorderRadius.circular(MuseRadius.pane),
             ),
-            Icon(Icons.open_in_full_rounded, size: 15, color: p.inkMuted),
-          ],
-        ),
-      ),
+            child: Row(
+              children: [
+                Icon(Icons.lyrics_outlined, size: 17, color: p.amberAccent),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    preview,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: p.ink,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                Icon(Icons.open_in_full_rounded, size: 15, color: p.inkMuted),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -979,7 +1066,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
     final meta = c.trackMetadataFor(rawTitle);
     final streamVideo = c.currentStreamVideo;
     final prog = streamVideo != null
-        ? c.downloadProgress[streamVideo.id.value]
+        ? c.downloadProgressFor(streamVideo.id.value)
         : null;
     final showDownloadBtn = c.canDownloadCurrentTrack;
     final isDownloading = c.isCurrentTrackDownloading;
@@ -1010,7 +1097,11 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                   onTap: () =>
                       openArtistMixIfAvailable(context, c, primaryArtist),
                   child: Text(
-                    c.isBuffering
+                    c.waitingForNetwork
+                        ? 'Waiting for network...'
+                        : c.isRecoveringStream
+                        ? 'Reconnecting stream...'
+                        : c.isBuffering
                         ? 'Buffering stream...'
                         : [
                             if (parsed.artist.isNotEmpty)
@@ -1023,7 +1114,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                       fontSize: 13,
-                      color: c.isBuffering ? p.cobaltStream : p.inkMuted,
+                      color:
+                          (c.isBuffering ||
+                              c.isRecoveringStream ||
+                              c.waitingForNetwork)
+                          ? p.cobaltStream
+                          : p.inkMuted,
                     ),
                   ),
                 ),

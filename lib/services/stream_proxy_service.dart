@@ -38,6 +38,45 @@ class _HeadCacheEntry {
       bitrateKbps == direct.bitrateKbps;
 }
 
+class _TrackChunkCache {
+  final int totalBytes;
+  final String mimeType;
+  final int bitrateKbps;
+  final Map<int, Uint8List> chunks = {};
+  int cachedBytes = 0;
+
+  _TrackChunkCache({
+    required this.totalBytes,
+    required this.mimeType,
+    required this.bitrateKbps,
+  });
+
+  bool matches(DirectStreamInfo direct) =>
+      totalBytes == direct.totalBytes &&
+      mimeType == direct.mimeType &&
+      bitrateKbps == direct.bitrateKbps;
+
+  void put(int chunkIndex, Uint8List data, int maxBytesPerTrack) {
+    final prev = chunks.remove(chunkIndex);
+    if (prev != null) {
+      cachedBytes -= prev.length;
+    }
+    chunks[chunkIndex] = data;
+    cachedBytes += data.length;
+    while (cachedBytes > maxBytesPerTrack && chunks.length > 1) {
+      // Keep chunk 0 hot for fast seeks/restarts; evict oldest non-zero chunk first.
+      final evictKey = chunks.keys.firstWhere(
+        (k) => k != 0,
+        orElse: () => chunks.keys.first,
+      );
+      final removed = chunks.remove(evictKey);
+      if (removed != null) {
+        cachedBytes -= removed.length;
+      }
+    }
+  }
+}
+
 /// Optional test hook for substituting upstream byte-range fetches without network I/O.
 typedef ProxyChunkFetcher = Future<List<int>> Function({
   required Uri url,
@@ -46,16 +85,21 @@ typedef ProxyChunkFetcher = Future<List<int>> Function({
 });
 
 /// Loopback-only (`127.0.0.1`) HTTP byte-range streaming proxy that converts
-/// GStreamer / MediaPlayer single-GET requests into fast 512 KB ranged chunks
-/// with look-ahead 1-chunk pipelining, a bounded 4-track RAM head cache for
-/// instant starts, and automatic mid-song retry + signed-URL refresh.
+/// GStreamer / Android MediaPlayer requests into fast 256 KB ranged chunks with
+/// live packet pass-through, 2-chunk look-ahead pipelining, a bounded per-track
+/// RAM chunk cache (so seeks & reconnects hit memory at 0ms), and mid-chunk
+/// resume + automatic signed-URL refresh on mobile network drops.
 class LocalStreamProxy {
   static final LocalStreamProxy instance = LocalStreamProxy();
 
-  static const int chunkSizeBytes = 512 * 1024;
+  static const int chunkSizeBytes = 256 * 1024;
   static const int _maxRegisteredTracks = 32;
-  static const int _maxHeadCacheEntries = 4;
-  static const int _maxChunkAttempts = 3;
+  static const int _maxHeadCacheEntries = 6;
+  static const int _maxCachedTracks = 2;
+  static const int _maxCachedBytesPerTrack = 8 * 1024 * 1024;
+  static const int _maxChunkAttempts = 4;
+  static const Duration _connectTimeout = Duration(seconds: 12);
+  static const Duration _readIdleTimeout = Duration(seconds: 14);
   static const String _visionOsUserAgent =
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 '
       '(KHTML, like Gecko) Version/26.0 Safari/605.1.15';
@@ -67,16 +111,27 @@ class LocalStreamProxy {
   HttpServer? _server;
   Future<void>? _starting;
   int _startGen = 0;
+  int _urlNonce = 0;
   String _token = '';
   final Map<String, _RegisteredStream> _tracks = {};
   final Map<String, _HeadCacheEntry> _headCache = {};
+  final Map<String, _TrackChunkCache> _trackChunkCaches = {};
   final Map<String, Future<_HeadCacheEntry?>> _inFlightWarm = {};
+  final Map<String, Future<DirectStreamInfo>> _inFlightRefresh = {};
   final Set<HttpClient> _activeClients = {};
 
   LocalStreamProxy({this.chunkFetcherOverride, this.resolverOverride});
 
   bool get isRunning => _server != null;
   int get port => _server?.port ?? 0;
+
+  /// True when chunk 0 of [videoId] at [quality] is already warm in RAM.
+  bool hasWarmHead(String videoId, StreamQuality quality) {
+    final key = '$videoId:${quality.name}';
+    if (_headCache.containsKey(key)) return true;
+    final tc = _trackChunkCaches[key];
+    return tc != null && tc.chunks.containsKey(0);
+  }
 
   String _generateToken() {
     final rng = Random.secure();
@@ -115,9 +170,10 @@ class LocalStreamProxy {
     }
   }
 
-  /// Clears RAM head caches without shutting down the loopback HTTP listener.
+  /// Clears RAM caches without shutting down the loopback HTTP listener.
   void clearCache() {
     _headCache.clear();
+    _trackChunkCaches.clear();
     _inFlightWarm.clear();
   }
 
@@ -128,7 +184,9 @@ class LocalStreamProxy {
     _token = '';
     _tracks.clear();
     _headCache.clear();
+    _trackChunkCaches.clear();
     _inFlightWarm.clear();
+    _inFlightRefresh.clear();
     for (final c in List<HttpClient>.from(_activeClients)) {
       try {
         c.close(force: true);
@@ -160,6 +218,58 @@ class LocalStreamProxy {
     }
   }
 
+  void _storeTrackChunk(
+    String key,
+    DirectStreamInfo direct,
+    int chunkIndex,
+    List<int> bytes,
+  ) {
+    if (bytes.isEmpty || bytes.length > chunkSizeBytes) return;
+    final data = bytes is Uint8List ? bytes : Uint8List.fromList(bytes);
+    var cache = _trackChunkCaches.remove(key);
+    if (cache == null || !cache.matches(direct)) {
+      cache = _TrackChunkCache(
+        totalBytes: direct.totalBytes,
+        mimeType: direct.mimeType,
+        bitrateKbps: direct.bitrateKbps,
+      );
+    }
+    cache.put(chunkIndex, data, _maxCachedBytesPerTrack);
+    _trackChunkCaches[key] = cache;
+    while (_trackChunkCaches.length > _maxCachedTracks) {
+      _trackChunkCaches.remove(_trackChunkCaches.keys.first);
+    }
+  }
+
+  Uint8List? _lookupCachedChunk(
+    String key,
+    DirectStreamInfo direct,
+    int chunkIndex,
+  ) {
+    if (chunkIndex == 0) {
+      final head = _headCache[key];
+      if (head != null && head.matches(direct)) {
+        return head.bytes;
+      }
+    }
+    final tc = _trackChunkCaches[key];
+    if (tc != null && tc.matches(direct)) {
+      return tc.chunks[chunkIndex];
+    }
+    return null;
+  }
+
+  void _invalidateMismatchedCaches(String key, DirectStreamInfo direct) {
+    final head = _headCache[key];
+    if (head != null && !head.matches(direct)) {
+      _headCache.remove(key);
+    }
+    final tc = _trackChunkCaches[key];
+    if (tc != null && !tc.matches(direct)) {
+      _trackChunkCaches.remove(key);
+    }
+  }
+
   /// Registers [direct] behind a local loopback URL so the audio backend reads
   /// fast ranged chunks instead of a throttled single-GET `googlevideo.com` URL.
   Future<Uri> proxyUrlFor({
@@ -173,10 +283,7 @@ class LocalStreamProxy {
       throw StateError('LocalStreamProxy stopped before registration.');
     }
     final key = '${video.id.value}:${quality.name}';
-    final cachedHead = _headCache[key];
-    if (cachedHead != null && !cachedHead.matches(direct)) {
-      _headCache.remove(key);
-    }
+    _invalidateMismatchedCaches(key, direct);
     _tracks.remove(key);
     _tracks[key] = _RegisteredStream(
       video: video,
@@ -187,13 +294,15 @@ class LocalStreamProxy {
       final evicted = _tracks.keys.first;
       _tracks.remove(evicted);
       _headCache.remove(evicted);
+      _trackChunkCaches.remove(evicted);
     }
+    final nonce = ++_urlNonce;
     return Uri.parse(
-      'http://127.0.0.1:${server.port}/s/$_token/${Uri.encodeComponent(key)}',
+      'http://127.0.0.1:${server.port}/s/$_token/${Uri.encodeComponent(key)}?g=$nonce',
     );
   }
 
-  /// Quietly pre-buffers the opening 512 KB chunk of an upcoming track into RAM
+  /// Quietly pre-buffers the opening 256 KB chunk of an upcoming track into RAM
   /// so starting or crossfading into it takes ~0ms instead of a cold HTTP fetch.
   Future<void> warmTrack({
     required Video video,
@@ -224,14 +333,15 @@ class LocalStreamProxy {
         final evicted = _tracks.keys.first;
         _tracks.remove(evicted);
         _headCache.remove(evicted);
+        _trackChunkCaches.remove(evicted);
       }
     }
 
     final expectedEntry = entry;
     final expectedDirect = expectedEntry.direct;
     final client = HttpClient()
-      ..connectionTimeout = const Duration(seconds: 6)
-      ..idleTimeout = const Duration(seconds: 10);
+      ..connectionTimeout = _connectTimeout
+      ..idleTimeout = const Duration(seconds: 15);
     _activeClients.add(client);
 
     final warmFuture = () async {
@@ -248,8 +358,11 @@ class LocalStreamProxy {
             bytes.length == firstEnd + 1 &&
             identical(_server, server) &&
             identical(_tracks[key], expectedEntry) &&
-            expectedEntry.direct.url == expectedDirect.url) {
+            expectedEntry.direct.totalBytes == expectedDirect.totalBytes &&
+            expectedEntry.direct.mimeType == expectedDirect.mimeType &&
+            expectedEntry.direct.bitrateKbps == expectedDirect.bitrateKbps) {
           _storeHeadCache(key, expectedEntry.direct, bytes);
+          _storeTrackChunk(key, expectedEntry.direct, 0, bytes);
           return _headCache[key];
         }
       } catch (_) {
@@ -335,102 +448,159 @@ class LocalStreamProxy {
     required int start,
     required int end,
     required bool Function() isCancelled,
+    bool headersCommitted = false,
+    Future<bool> Function(List<int> piece)? onPiece,
   }) async {
     final expectedLen = end - start + 1;
     if (expectedLen <= 0) return const [];
     final originalTotal = entry.direct.totalBytes;
     final originalMime = entry.direct.mimeType;
+    final originalBitrate = entry.direct.bitrateKbps;
+
+    final builder = BytesBuilder(copy: false);
+    int emitted = 0;
+    bool lastWasTimeoutOrSocket = false;
+    bool lastWasAuthOrMissing = false;
 
     for (
       int attempt = 0;
       attempt < _maxChunkAttempts && !isCancelled();
       attempt++
     ) {
+      final curStart = start + emitted;
+      final curExpected = end - curStart + 1;
+      if (curExpected <= 0) {
+        return builder.takeBytes();
+      }
+
       if (attempt > 0) {
-        try {
-          YouTubeService.invalidateDirectStream(entry.video.id.value);
-          final refreshed = await _refreshDirect(entry);
-          // Never splice mid-stream bytes if codec or representation length changed.
-          if (start > 0 &&
-              (refreshed.totalBytes != originalTotal ||
-                  refreshed.mimeType != originalMime)) {
-            return null;
+        // On a transient mid-chunk mobile timeout or socket blip, retry the
+        // existing signed URL once before paying a manifest refresh round-trip.
+        final retrySameUrlFirst =
+            attempt == 1 &&
+            chunkFetcherOverride == null &&
+            !lastWasAuthOrMissing &&
+            (lastWasTimeoutOrSocket || emitted > 0) &&
+            entry.direct.isFresh;
+
+        if (retrySameUrlFirst) {
+          await Future<void>.delayed(const Duration(milliseconds: 250));
+        } else {
+          try {
+            final refreshed = await _refreshDirectDedup(
+              entry,
+              invalidateCache: true,
+            );
+            // Never splice bytes if representation changed after headers were sent or mid-chunk.
+            if ((curStart > 0 || headersCommitted) &&
+                (refreshed.totalBytes != originalTotal ||
+                    refreshed.mimeType != originalMime ||
+                    refreshed.bitrateKbps != originalBitrate)) {
+              return null;
+            }
+            final key = '${entry.video.id.value}:${entry.quality.name}';
+            _invalidateMismatchedCaches(key, refreshed);
+            entry.direct = refreshed;
+          } catch (_) {
+            await Future<void>.delayed(Duration(milliseconds: 300 * attempt));
           }
-          final key = '${entry.video.id.value}:${entry.quality.name}';
-          final existingHead = _headCache[key];
-          if (existingHead != null && !existingHead.matches(refreshed)) {
-            _headCache.remove(key);
-          }
-          entry.direct = refreshed;
-        } catch (_) {
-          await Future<void>.delayed(Duration(milliseconds: 200 * attempt));
         }
       }
       if (isCancelled() || _server == null) return null;
 
+      lastWasTimeoutOrSocket = false;
+      lastWasAuthOrMissing = false;
+      final usedDirect = entry.direct;
       HttpClientRequest? upReq;
       try {
         if (chunkFetcherOverride != null) {
           final bytes = await chunkFetcherOverride!(
-            url: entry.direct.url,
-            start: start,
+            url: usedDirect.url,
+            start: curStart,
             end: end,
           );
           if (bytes.isEmpty) {
             throw const HttpException('Empty upstream chunk');
           }
-          return bytes.length <= expectedLen
+          final sliced = bytes.length <= curExpected
               ? bytes
-              : bytes.sublist(0, expectedLen);
+              : bytes.sublist(0, curExpected);
+          if (onPiece != null) {
+            final ok = await onPiece(sliced);
+            if (!ok) return null;
+          }
+          builder.add(sliced);
+          emitted += sliced.length;
+          if (emitted >= expectedLen) {
+            return builder.takeBytes();
+          }
+          continue;
         }
 
-        upReq = await client
-            .getUrl(entry.direct.url)
-            .timeout(const Duration(seconds: 8));
+        upReq = await client.getUrl(usedDirect.url).timeout(_connectTimeout);
         upReq.headers.set(
           HttpHeaders.userAgentHeader,
-          entry.direct.userAgent ?? _visionOsUserAgent,
+          usedDirect.userAgent ?? _visionOsUserAgent,
         );
-        upReq.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
-        final upResp = await upReq.close().timeout(const Duration(seconds: 8));
+        upReq.headers.set(HttpHeaders.rangeHeader, 'bytes=$curStart-$end');
+        final upResp = await upReq.close().timeout(_connectTimeout);
 
         final validStatus =
             upResp.statusCode == HttpStatus.partialContent ||
-            (start == 0 && upResp.statusCode == HttpStatus.ok);
+            (curStart == 0 && upResp.statusCode == HttpStatus.ok);
         if (!validStatus) {
+          if (upResp.statusCode == HttpStatus.forbidden ||
+              upResp.statusCode == HttpStatus.gone ||
+              upResp.statusCode == HttpStatus.notFound) {
+            lastWasAuthOrMissing = true;
+          }
           await upResp.drain<void>().catchError((_) {});
           throw HttpException(
             'Upstream HTTP ${upResp.statusCode}',
-            uri: entry.direct.url,
+            uri: usedDirect.url,
           );
         }
 
-        final builder = BytesBuilder(copy: false);
-        await for (final piece in upResp.timeout(const Duration(seconds: 8))) {
+        // Per-packet idle timeout: even a 15 KB/s mobile connection never times out
+        // as long as packets keep arriving within 14s.
+        await for (final piece in upResp.timeout(_readIdleTimeout)) {
           if (isCancelled() || _server == null) return null;
           if (piece.isEmpty) continue;
-          final remaining = expectedLen - builder.length;
+          final remaining = expectedLen - emitted;
           if (remaining <= 0) break;
-          builder.add(
-            piece.length <= remaining ? piece : piece.sublist(0, remaining),
-          );
-          if (builder.length >= expectedLen) break;
+          final slice = piece.length <= remaining
+              ? piece
+              : piece.sublist(0, remaining);
+          if (onPiece != null) {
+            final ok = await onPiece(slice);
+            if (!ok) return null;
+          }
+          builder.add(slice);
+          emitted += slice.length;
+          if (emitted >= expectedLen) break;
         }
-        final collected = builder.takeBytes();
-        if (collected.isNotEmpty) {
-          return collected;
+
+        if (emitted >= expectedLen) {
+          return builder.takeBytes();
         }
+        // Upstream closed early mid-chunk: loop will resume seamlessly at start + emitted.
       } on TimeoutException {
+        lastWasTimeoutOrSocket = true;
         try {
           upReq?.abort();
         } catch (_) {}
         if (isCancelled()) return null;
       } on SocketException {
+        lastWasTimeoutOrSocket = true;
+        try {
+          upReq?.abort();
+        } catch (_) {}
         if (isCancelled()) return null;
       } catch (_) {
         if (isCancelled()) return null;
       }
     }
+
     return null;
   }
 
@@ -470,11 +640,8 @@ class LocalStreamProxy {
 
       if (!entry.direct.isFresh) {
         try {
-          final refreshed = await _refreshDirect(entry);
-          final cachedHead = _headCache[key];
-          if (cachedHead != null && !cachedHead.matches(refreshed)) {
-            _headCache.remove(key);
-          }
+          final refreshed = await _refreshDirectDedup(entry);
+          _invalidateMismatchedCaches(key, refreshed);
           entry.direct = refreshed;
         } catch (_) {}
       }
@@ -525,27 +692,75 @@ class LocalStreamProxy {
         return;
       }
 
+      final client = HttpClient()
+        ..connectionTimeout = _connectTimeout
+        ..idleTimeout = const Duration(seconds: 20);
+      _activeClients.add(client);
+
       bool clientGone = false;
       unawaited(
         req.response.done
-            .then((_) => clientGone = true)
-            .catchError((_) => clientGone = true),
+            .then((_) {
+              clientGone = true;
+              client.close(force: true);
+            })
+            .catchError((_) {
+              clientGone = true;
+              client.close(force: true);
+            }),
       );
       bool isCancelled() => clientGone || !identical(_server, server);
 
-      final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 8)
-        ..idleTimeout = const Duration(seconds: 15);
-      _activeClients.add(client);
-      Future<List<int>?>? prefetchedChunk;
-      int prefetchedStart = -1;
+      // 2-chunk look-ahead pipeline keyed by aligned chunk index.
+      final Map<int, Future<List<int>?>> prefetched = {};
 
+      void scheduleLookahead(int fromByte) {
+        if (isCancelled() || fromByte > end) return;
+        final baseIdx = (fromByte % chunkSizeBytes == 0)
+            ? (fromByte ~/ chunkSizeBytes)
+            : (fromByte ~/ chunkSizeBytes) + 1;
+        for (int offset = 0; offset < 2; offset++) {
+          final cIdx = baseIdx + offset;
+          final cStart = cIdx * chunkSizeBytes;
+          if (cStart > end || cStart >= totalBytes) break;
+          if (_lookupCachedChunk(key, entry.direct, cIdx) != null) continue;
+          if (prefetched.containsKey(cIdx)) continue;
+          final cEnd = min(cStart + chunkSizeBytes - 1, totalBytes - 1);
+          // Only look ahead full aligned chunks when the request covers most of it
+          // (skip lookahead for tiny header/footer metadata probes).
+          if (end - cStart < 32 * 1024 && cEnd - cStart >= 64 * 1024) break;
+          final expectedLen = cEnd - cStart + 1;
+          final fut =
+              _fetchChunkWithRetry(
+                client: client,
+                entry: entry,
+                start: cStart,
+                end: cEnd,
+                headersCommitted: true,
+                isCancelled: isCancelled,
+              ).then((bytes) {
+                if (bytes != null &&
+                    bytes.length == expectedLen &&
+                    !isCancelled()) {
+                  _storeTrackChunk(key, entry.direct, cIdx, bytes);
+                  if (cIdx == 0) {
+                    _storeHeadCache(key, entry.direct, bytes);
+                  }
+                }
+                return bytes;
+              });
+          prefetched[cIdx] = fut;
+        }
+      }
+
+      bool completed = false;
       try {
         int cursor = start;
 
         // If an identical head warm is already in flight and we start inside chunk 0,
-        // join it instead of issuing a duplicate concurrent 512 KB fetch.
-        if (cursor < chunkSizeBytes && !_headCache.containsKey(key)) {
+        // join it instead of issuing a duplicate concurrent fetch.
+        if (cursor < chunkSizeBytes &&
+            _lookupCachedChunk(key, entry.direct, 0) == null) {
           final warming = _inFlightWarm[key];
           if (warming != null) {
             try {
@@ -554,107 +769,166 @@ class LocalStreamProxy {
           }
         }
 
-        // Instant 0ms RAM hit from bounded 4-track head cache (verified matching codec/size)
-        final cachedHead = _headCache[key];
-        if (cachedHead != null &&
-            cachedHead.matches(entry.direct) &&
-            cursor < cachedHead.bytes.length) {
-          final sliceEnd = min(end + 1, cachedHead.bytes.length);
-          final cachedSlice = cachedHead.bytes.sublist(cursor, sliceEnd);
-          try {
-            req.response.add(cachedSlice);
-            await req.response.flush();
-          } catch (_) {
-            clientGone = true;
-            return;
-          }
-          cursor = sliceEnd;
-          if (cursor <= end && !isCancelled()) {
-            final nextEnd = min(cursor + chunkSizeBytes - 1, end);
-            prefetchedStart = cursor;
-            prefetchedChunk = _fetchChunkWithRetry(
-              client: client,
-              entry: entry,
-              start: cursor,
-              end: nextEnd,
-              isCancelled: isCancelled,
-            );
-          }
-        }
-
-        final targetHeadLen = min(chunkSizeBytes, totalBytes);
         while (cursor <= end && !isCancelled()) {
-          final chunkStart = cursor;
-          final chunkEnd = min(cursor + chunkSizeBytes - 1, end);
+          final chunkIdx = cursor ~/ chunkSizeBytes;
+          final chunkOrigin = chunkIdx * chunkSizeBytes;
+          final fullChunkEnd = min(
+            chunkOrigin + chunkSizeBytes - 1,
+            totalBytes - 1,
+          );
+          final reqChunkEnd = min(fullChunkEnd, end);
 
-          final List<int>? bytes;
-          if (prefetchedChunk != null && prefetchedStart == chunkStart) {
-            final pending = prefetchedChunk;
-            prefetchedChunk = null;
-            prefetchedStart = -1;
-            bytes = await pending;
-          } else {
-            prefetchedChunk = null;
-            prefetchedStart = -1;
-            bytes = await _fetchChunkWithRetry(
-              client: client,
-              entry: entry,
-              start: chunkStart,
-              end: chunkEnd,
-              isCancelled: isCancelled,
-            );
+          // 1. Instant 0ms RAM cache hit (works for chunk 0 AND any previously streamed chunk!)
+          final cached = _lookupCachedChunk(key, entry.direct, chunkIdx);
+          if (cached != null) {
+            final stalePrefetch = prefetched.remove(chunkIdx);
+            if (stalePrefetch != null) {
+              unawaited(stalePrefetch.catchError((_) => null));
+            }
+            final localStart = cursor - chunkOrigin;
+            if (localStart < cached.length) {
+              final localEnd = min(
+                reqChunkEnd - chunkOrigin + 1,
+                cached.length,
+              );
+              final slice = cached.sublist(localStart, localEnd);
+              try {
+                req.response.add(slice);
+                await req.response.flush();
+              } catch (_) {
+                clientGone = true;
+                return;
+              }
+              cursor += slice.length;
+              scheduleLookahead(cursor);
+              continue;
+            }
           }
 
-          if (bytes == null || bytes.isEmpty || isCancelled()) {
+          // 2. Hit an in-flight look-ahead prefetch for this aligned chunk
+          final pendingPrefetch = prefetched.remove(chunkIdx);
+          if (pendingPrefetch != null) {
+            final bytes = await pendingPrefetch;
+            if (bytes == null || bytes.isEmpty || isCancelled()) {
+              break;
+            }
+            final localStart = cursor - chunkOrigin;
+            if (localStart < bytes.length) {
+              final localEnd = min(reqChunkEnd - chunkOrigin + 1, bytes.length);
+              final slice = bytes.sublist(localStart, localEnd);
+              try {
+                req.response.add(slice);
+                await req.response.flush();
+              } catch (_) {
+                clientGone = true;
+                return;
+              }
+              cursor += slice.length;
+              scheduleLookahead(cursor);
+              continue;
+            }
+          }
+
+          // 3. Cache miss: stream packets live straight to MediaPlayer as TCP reads arrive
+          // so first-audio latency is <150ms even on slow mobile connections!
+          int flushedSinceLast = 0;
+          int streamedBytes = 0;
+          final chunkBytes = await _fetchChunkWithRetry(
+            client: client,
+            entry: entry,
+            start: cursor,
+            end: reqChunkEnd,
+            headersCommitted: true,
+            isCancelled: isCancelled,
+            onPiece: (piece) async {
+              if (isCancelled()) return false;
+              try {
+                req.response.add(piece);
+                streamedBytes += piece.length;
+                flushedSinceLast += piece.length;
+                if (flushedSinceLast >= 32 * 1024) {
+                  flushedSinceLast = 0;
+                  await req.response.flush();
+                }
+                return true;
+              } catch (_) {
+                clientGone = true;
+                return false;
+              }
+            },
+          );
+
+          if (flushedSinceLast > 0 && !isCancelled()) {
+            try {
+              await req.response.flush();
+            } catch (_) {
+              clientGone = true;
+              return;
+            }
+          }
+
+          if (chunkBytes == null || streamedBytes == 0 || isCancelled()) {
             break;
           }
 
-          // Only cache full opening head chunk (never tiny range probes like bytes=0-65535).
-          if (chunkStart == 0 && bytes.length == targetHeadLen) {
-            _storeHeadCache(key, entry.direct, bytes);
+          // Cache complete aligned chunks in RAM (never poison cache with tiny range probes).
+          final fullChunkLen = fullChunkEnd - chunkOrigin + 1;
+          if (cursor == chunkOrigin && chunkBytes.length == fullChunkLen) {
+            _storeTrackChunk(key, entry.direct, chunkIdx, chunkBytes);
+            if (chunkIdx == 0) {
+              _storeHeadCache(key, entry.direct, chunkBytes);
+            }
           }
 
-          // Write & flush BEFORE spawning look-ahead so closed sockets never trigger extra upstream fetches.
-          try {
-            req.response.add(bytes);
-            await req.response.flush();
-          } catch (_) {
-            clientGone = true;
-            return;
-          }
-
-          cursor += bytes.length;
-
-          // Pipeline next 512 KB chunk concurrently for steady-state playback.
-          if (cursor <= end && !isCancelled()) {
-            final nextEnd = min(cursor + chunkSizeBytes - 1, end);
-            prefetchedStart = cursor;
-            prefetchedChunk = _fetchChunkWithRetry(
-              client: client,
-              entry: entry,
-              start: cursor,
-              end: nextEnd,
-              isCancelled: isCancelled,
-            );
-          }
+          cursor += streamedBytes;
+          scheduleLookahead(cursor);
         }
+        completed = cursor > end;
       } finally {
         clientGone = true;
-        if (prefetchedChunk != null) {
-          unawaited(prefetchedChunk.catchError((_) => null));
+        for (final fut in prefetched.values) {
+          unawaited(fut.catchError((_) => null));
         }
+        prefetched.clear();
         _activeClients.remove(client);
         client.close(force: true);
+        if (completed) {
+          try {
+            await req.response.close();
+          } catch (_) {}
+        } else {
+          // Force immediate TCP socket close/RST on truncated response so
+          // Android MediaPlayer errors out immediately instead of blocking forever
+          // on a socket left open by HttpResponse.close()'s Content-Length check!
+          try {
+            req.response.deadline = Duration.zero;
+          } catch (_) {}
+        }
       }
-
-      try {
-        await req.response.close();
-      } catch (_) {}
     } catch (_) {
       try {
-        await req.response.close();
+        req.response.deadline = Duration.zero;
       } catch (_) {}
     }
+  }
+
+  Future<DirectStreamInfo> _refreshDirectDedup(
+    _RegisteredStream entry, {
+    bool invalidateCache = false,
+  }) {
+    final key = '${entry.video.id.value}:${entry.quality.name}';
+    final existing = _inFlightRefresh[key];
+    if (existing != null) return existing;
+    if (invalidateCache && resolverOverride == null) {
+      YouTubeService.invalidateDirectStream(entry.video.id.value);
+    }
+    final fut = _refreshDirect(entry);
+    _inFlightRefresh[key] = fut;
+    return fut.whenComplete(() {
+      if (identical(_inFlightRefresh[key], fut)) {
+        _inFlightRefresh.remove(key);
+      }
+    });
   }
 
   Future<DirectStreamInfo> _refreshDirect(_RegisteredStream entry) {

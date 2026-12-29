@@ -268,6 +268,8 @@ class _LibraryScreenState extends State<LibraryScreen> {
                               },
                             )
                           : ListView.builder(
+                              keyboardDismissBehavior:
+                                  ScrollViewKeyboardDismissBehavior.onDrag,
                               padding: EdgeInsets.fromLTRB(hPad, 0, hPad, 24),
                               itemCount: filtered.length,
                               itemBuilder: (ctx, i) {
@@ -277,6 +279,9 @@ class _LibraryScreenState extends State<LibraryScreen> {
                                 return Dismissible(
                                   key: ValueKey(f.path),
                                   direction: DismissDirection.endToStart,
+                                  dismissThresholds: const {
+                                    DismissDirection.endToStart: 0.55,
+                                  },
                                   confirmDismiss: (_) =>
                                       _confirmDeleteOnly(context, f),
                                   onDismissed: (_) => _performDelete(f),

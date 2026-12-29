@@ -53,6 +53,8 @@ class _AdaptiveShellState extends State<AdaptiveShell> {
     super.dispose();
   }
 
+  DateTime? _lastLibraryTabLoad;
+
   void _navigateTo(
     int tabIndex, {
     bool focusSearch = false,
@@ -60,7 +62,14 @@ class _AdaptiveShellState extends State<AdaptiveShell> {
   }) {
     setState(() => _index = tabIndex);
     if (tabIndex == 2) {
-      widget.controller.loadLibrary();
+      final now = DateTime.now();
+      final stale =
+          _lastLibraryTabLoad == null ||
+          now.difference(_lastLibraryTabLoad!) > const Duration(seconds: 60);
+      if (widget.controller.librarySongs.isEmpty || stale) {
+        _lastLibraryTabLoad = now;
+        widget.controller.loadLibrary();
+      }
     }
     if (tabIndex == 1 && initialQuery != null && initialQuery.isNotEmpty) {
       _externalSearchQuery.value = initialQuery;
@@ -274,7 +283,14 @@ class _AdaptiveShellState extends State<AdaptiveShell> {
           },
         ),
         Expanded(
-          child: IndexedStack(key: _pagesKey, index: _index, children: pages),
+          child: IndexedStack(
+            key: _pagesKey,
+            index: _index,
+            children: [
+              for (int i = 0; i < pages.length; i++)
+                TickerMode(enabled: _index == i, child: pages[i]),
+            ],
+          ),
         ),
       ],
     );

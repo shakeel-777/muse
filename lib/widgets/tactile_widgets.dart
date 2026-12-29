@@ -93,13 +93,16 @@ class LikedHeartIconBox extends StatelessWidget {
   }
 }
 
-/// Shared pulsing skeleton list for async search and similar-radio panels.
-class TrackListSkeleton extends StatelessWidget {
+/// Shared pulsing skeleton list for async search and similar-radio panels,
+/// driven by a single shared [AnimationController] instead of N*3 separate tickers.
+class TrackListSkeleton extends StatefulWidget {
   final ScrollController? controller;
   final EdgeInsetsGeometry padding;
   final int itemCount;
   final double artSize;
   final double artRadius;
+  final bool shrinkWrap;
+  final ScrollPhysics? physics;
 
   const TrackListSkeleton({
     super.key,
@@ -108,36 +111,108 @@ class TrackListSkeleton extends StatelessWidget {
     this.itemCount = 7,
     this.artSize = 46,
     this.artRadius = 6,
+    this.shrinkWrap = false,
+    this.physics,
   });
 
   @override
+  State<TrackListSkeleton> createState() => _TrackListSkeletonState();
+}
+
+class _TrackListSkeletonState extends State<TrackListSkeleton>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1100),
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    if (reduce) {
+      if (_ctrl.isAnimating) _ctrl.stop();
+    } else if (!_ctrl.isAnimating) {
+      _ctrl.repeat(reverse: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
-    return ListView.builder(
-      controller: controller,
-      padding: padding,
-      itemCount: itemCount,
-      itemBuilder: (_, i) => Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: Row(
-          children: [
-            StudioSkeletonBox(
-              width: artSize,
-              height: artSize,
-              radius: artRadius,
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  StudioSkeletonBox(width: 144.0 + (i % 3) * 36.0, height: 13),
-                  const SizedBox(height: 6),
-                  StudioSkeletonBox(width: 92.0 + (i % 2) * 30.0, height: 11),
-                ],
-              ),
-            ),
-          ],
+    final p = context.muse;
+    final reduce = MediaQuery.disableAnimationsOf(context);
+
+    Widget box(double width, double height, {double radius = 6, Color? color}) {
+      return Container(
+        width: width,
+        height: height,
+        decoration: BoxDecoration(
+          color: color ?? p.surfaceElevated,
+          borderRadius: BorderRadius.circular(radius),
         ),
+      );
+    }
+
+    Widget buildList(Color color) {
+      return ListView.builder(
+        controller: widget.controller,
+        padding: widget.padding,
+        shrinkWrap: widget.shrinkWrap,
+        physics: widget.physics,
+        itemCount: widget.itemCount,
+        itemBuilder: (_, i) => Padding(
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          child: Row(
+            children: [
+              box(
+                widget.artSize,
+                widget.artSize,
+                radius: widget.artRadius,
+                color: color,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    box(144.0 + (i % 3) * 36.0, 13, color: color),
+                    const SizedBox(height: 6),
+                    box(92.0 + (i % 2) * 30.0, 11, color: color),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    if (reduce) {
+      return buildList(p.surfaceElevated);
+    }
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (_, _) {
+          final color = Color.lerp(
+            p.surfaceElevated.withValues(alpha: 0.55),
+            p.surfaceElevated,
+            _ctrl.value,
+          )!;
+          return buildList(color);
+        },
       ),
     );
   }
@@ -1425,7 +1500,7 @@ class _TrackListRowState extends State<TrackListRow> {
     final p = context.muse;
     final entry = widget.entry;
     final parsed = splitTrackArtistTitle(entry);
-    final isLiked = c.likedSongs.contains(entry);
+    final isLiked = c.isLiked(entry);
     final isStream = entry.startsWith('TITLE:') || isTempStreamCachePath(entry);
     final display = songDisplayName(entry);
     final primaryArtist = parsed.artist.split(',').first.trim();
@@ -1514,9 +1589,12 @@ class _TrackListRowState extends State<TrackListRow> {
     final rawName = songDisplayName(entry);
     final parsed = splitTrackArtistTitle(entry);
     final isCurrent =
-        c.nowPlayingPath == entry || (isStream && c.nowPlayingTitle == rawName);
+        c.nowPlayingPath == entry ||
+        (isStream && c.nowPlayingTitle == rawName) ||
+        (c.nowPlayingTitle != null &&
+            normalizeTrackKey(entry) == normalizeTrackKey(c.nowPlayingTitle!));
     final isPlaying = isCurrent && c.isPlaying;
-    final isLiked = c.likedSongs.contains(entry);
+    final isLiked = c.isLiked(entry);
     final isDownloading = c.isEntryDownloading(entry);
     final cachedArt = c.cachedArtPathFor(entry);
     final meta = c.trackMetadataFor(entry);
@@ -1524,7 +1602,7 @@ class _TrackListRowState extends State<TrackListRow> {
     final showIndex = widget.index != null && screenW >= 640;
     final showAlbum = widget.showAlbumColumn && screenW >= 820;
     final showDurationColumn = screenW >= 540;
-    final tapTargetSize = screenW < 640 ? 42.0 : 36.0;
+    final tapTargetSize = screenW < 640 ? 44.0 : 36.0;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,
