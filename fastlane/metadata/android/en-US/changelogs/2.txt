@@ -1,5 +1,5 @@
 v1.0.1 release:
-- Fixed screen-off playback stops and restarts at 0:00 via TimerPositionUpdater, app-scoped WakeLock/WiFiLock, AudioSession focus, and zero-glitch A/B crossfade deck swap
-- Rebuilt loopback streaming proxy with 256 KB live pass-through, 2-chunk lookahead, RAM chunk cache, and automatic network handoff recovery
-- Endless Muse DJ now auto-refills continuously until manually stopped or sleep timer fires
-- Instant 0ms DJ More/Less steering, reduced Android scroll lag, and mobile layout fixes
+- Fixed screen-off stops and 0:00 resets with TimerPositionUpdater, WakeLock/WiFiLock, AudioSession focus, and zero-glitch A/B crossfade swaps
+- Rebuilt loopback proxy with 256 KB live pass-through, 2-chunk lookahead, RAM chunk cache, and network handoff recovery
+- Endless Muse DJ auto-refills continuously until stopped or sleep timer fires
+- Instant 0ms DJ More/Less steering, smoother Android scrolling, and mobile layout fixes

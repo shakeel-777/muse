@@ -1,0 +1,5 @@
+v1.0.2 release:
+- Zero-buffer streaming proxy with 64 KB fast-start, 16 MB RAM ring buffer, and adaptive throughput bitrate selection
+- Gapless playback engine with 2-chunk next-track pre-warming for instant transitions and resilient stall recovery
+- 3-layer buffered waveform scrubber with live studio signal telemetry badge in Now Playing and Mini Player
+- Hardened reliability backed by 66 automated playback, proxy, and resilience stress tests
