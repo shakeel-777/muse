@@ -137,6 +137,7 @@ extension MuseControllerDj on MuseController {
           _localQueue.length,
           indexed.map((x) => x.entry),
         );
+        _onNextTrackChanged();
         _notify();
         return voters.length;
       },
@@ -352,6 +353,7 @@ extension MuseControllerDj on MuseController {
           final insertAt = (_localQueueIndex + 1).clamp(0, _localQueue.length);
           _localQueue.insertAll(insertAt, inserts);
           _shiftDjBoundaries(insertAt, inserts.length);
+          _onNextTrackChanged();
         }
       }
 
@@ -394,6 +396,7 @@ extension MuseControllerDj on MuseController {
                     );
                     _localQueue.insertAll(at, added);
                     _shiftDjBoundaries(at, added.length);
+                    _onNextTrackChanged();
                     _notify();
                   }
                 })
@@ -546,7 +549,7 @@ extension MuseControllerDj on MuseController {
   Future<void> _jumpToOfflineTrackForDj() async {
     if (_disposed || !_djActive || _librarySongs.isEmpty) return;
     final currentKey = MuseController._normalizeKey(_nowPlayingPath ?? '');
-    // First look for an offline track already queued ahead
+    // First look for an offline track (or downloaded TITLE match) already queued ahead
     for (int i = _localQueueIndex + 1; i < _localQueue.length; i++) {
       final cand = _localQueue[i];
       if (!cand.startsWith('TITLE:') &&
@@ -560,6 +563,20 @@ extension MuseControllerDj on MuseController {
           preserveDj: true,
         );
         return;
+      }
+      if (cand.startsWith('TITLE:')) {
+        final localMatch = findLocalMatchForQuery(cand.substring(6).trim());
+        if (localMatch != null && _knownLibraryPaths.contains(localMatch)) {
+          _localQueue[i] = localMatch;
+          _localQueueIndex = i;
+          await playLocalTrack(
+            localMatch,
+            queue: _localQueue,
+            index: i,
+            preserveDj: true,
+          );
+          return;
+        }
       }
     }
     // Otherwise append a fresh Offline Road Mix batch and start immediately
@@ -613,9 +630,10 @@ extension MuseControllerDj on MuseController {
     } finally {
       if (identical(_djRefillFuture, future)) {
         _djRefillFuture = null;
+        _djRefilling = false;
       }
-      _djRefilling = false;
       _syncWakeLock();
+      audioHandler?.syncState();
     }
   }
 

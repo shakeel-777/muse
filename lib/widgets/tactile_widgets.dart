@@ -420,7 +420,7 @@ class _AnimatedAcousticBarsState extends State<AnimatedAcousticBars>
         height: widget.size,
         child: CustomPaint(
           painter: _AcousticBarsPainter(
-            progress: 0.25,
+            animation: null,
             active: false,
             color: widget.color,
           ),
@@ -431,14 +431,11 @@ class _AnimatedAcousticBarsState extends State<AnimatedAcousticBars>
       child: SizedBox(
         width: widget.size,
         height: widget.size,
-        child: AnimatedBuilder(
-          animation: _ctrl,
-          builder: (_, _) => CustomPaint(
-            painter: _AcousticBarsPainter(
-              progress: _ctrl.value,
-              active: true,
-              color: widget.color,
-            ),
+        child: CustomPaint(
+          painter: _AcousticBarsPainter(
+            animation: _ctrl,
+            active: true,
+            color: widget.color,
           ),
         ),
       ),
@@ -447,15 +444,15 @@ class _AnimatedAcousticBarsState extends State<AnimatedAcousticBars>
 }
 
 class _AcousticBarsPainter extends CustomPainter {
-  final double progress;
+  final Animation<double>? animation;
   final bool active;
   final Color color;
 
   _AcousticBarsPainter({
-    required this.progress,
+    required this.animation,
     required this.active,
     required this.color,
-  });
+  }) : super(repaint: animation);
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -463,10 +460,11 @@ class _AcousticBarsPainter extends CustomPainter {
       ..color = color
       ..style = PaintingStyle.fill;
 
+    final progress = animation?.value ?? 0.25;
     final barWidth = size.width * 0.22;
     final gap = (size.width - barWidth * 3) / 2;
-    final phases = [0.0, 2.1, 4.2];
-    final resting = [0.38, 0.72, 0.50];
+    const phases = [0.0, 2.1, 4.2];
+    const resting = [0.38, 0.72, 0.50];
 
     for (int i = 0; i < 3; i++) {
       final hFactor = active
@@ -485,7 +483,7 @@ class _AcousticBarsPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_AcousticBarsPainter old) =>
-      old.progress != progress || old.active != active || old.color != color;
+      old.animation != animation || old.active != active || old.color != color;
 }
 
 /// Framed square album artwork supporting local files, official cached covers,
@@ -804,6 +802,7 @@ class StudioPillButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.muse;
+    final reduce = MediaQuery.disableAnimationsOf(context);
     final tint = activeColor ?? p.amberAccent;
     final bg = active
         ? tint.withValues(alpha: p.isDark ? 0.20 : 0.14)
@@ -813,7 +812,7 @@ class StudioPillButton extends StatelessWidget {
     return ScaleOnPress(
       onTap: onTap,
       child: AnimatedContainer(
-        duration: MuseMotion.fast,
+        duration: reduce ? Duration.zero : MuseMotion.fast,
         curve: MuseMotion.easeOut,
         padding: padding,
         decoration: BoxDecoration(
@@ -823,27 +822,182 @@ class StudioPillButton extends StatelessWidget {
               ? Border.all(color: tint.withValues(alpha: 0.42))
               : null,
         ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (icon != null) ...[
-              Icon(icon, size: 15, color: fg),
-              const SizedBox(width: 6),
-            ],
-            Text(
+        child: LayoutBuilder(
+          builder: (_, constraints) {
+            final textWidget = Text(
               label,
               maxLines: 1,
               softWrap: false,
+              overflow: TextOverflow.ellipsis,
               style: TextStyle(
                 color: fg,
                 fontSize: 12.5,
                 fontWeight: active ? FontWeight.w700 : FontWeight.w600,
                 fontFeatures: const [FontFeature.tabularFigures()],
               ),
-            ),
-          ],
+            );
+            return Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (icon != null) ...[
+                  Icon(icon, size: 15, color: fg),
+                  const SizedBox(width: 6),
+                ],
+                if (constraints.hasBoundedWidth)
+                  Flexible(child: textWidget)
+                else
+                  textWidget,
+              ],
+            );
+          },
         ),
       ),
+    );
+  }
+}
+
+/// Hardware-style signal and buffer health pill with optional next-track ready dot.
+/// Driven by [MuseController.streamHealthLabel] and [MuseController.isNextTrackReady].
+class StudioSignalBadge extends StatelessWidget {
+  final MuseController controller;
+  final bool compact;
+
+  const StudioSignalBadge({
+    super.key,
+    required this.controller,
+    this.compact = false,
+  });
+
+  Color _accentFor(MusePalette p, String label) {
+    if (controller.waitingForNetwork ||
+        controller.isRecoveringStream ||
+        controller.isBuffering) {
+      return p.cobaltStream;
+    }
+    final lower = label.toLowerCase();
+    if (!controller.isStreamMode || lower.startsWith('buffered')) {
+      return p.tealOffline;
+    }
+    if (lower.contains('saver')) {
+      return p.amberAccent;
+    }
+    return p.cobaltStream;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!controller.hasTrack) {
+      return const SizedBox.shrink();
+    }
+
+    return ValueListenableBuilder<double>(
+      valueListenable: controller.bufferedFractionNotifier,
+      builder: (context, _, _) {
+        final label = controller.streamHealthLabel.trim();
+        if (label.isEmpty) {
+          return const SizedBox.shrink();
+        }
+
+        final p = context.muse;
+        final accent = _accentFor(p, label);
+        final showReadyDot =
+            controller.isNextTrackReady &&
+            !controller.waitingForNetwork &&
+            !controller.isRecoveringStream;
+        final dotSize = compact ? 5.5 : 6.0;
+
+        return LayoutBuilder(
+          builder: (_, constraints) {
+            final textWidget = Text(
+              label,
+              maxLines: 1,
+              softWrap: false,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: accent,
+                fontSize: compact ? 10.5 : 11.0,
+                fontWeight: FontWeight.w700,
+                letterSpacing: 0.15,
+                height: 1.15,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            );
+
+            return Semantics(
+              label: showReadyDot ? '$label, next track ready' : label,
+              child: Container(
+                padding: compact
+                    ? const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5)
+                    : const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: p.isDark ? 0.14 : 0.10),
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(
+                    color: accent.withValues(alpha: p.isDark ? 0.32 : 0.28),
+                    width: 0.9,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: dotSize,
+                      height: dotSize,
+                      decoration: BoxDecoration(
+                        color: accent,
+                        shape: BoxShape.circle,
+                        boxShadow: p.isDark
+                            ? [
+                                BoxShadow(
+                                  color: accent.withValues(alpha: 0.50),
+                                  blurRadius: 4,
+                                ),
+                              ]
+                            : null,
+                      ),
+                    ),
+                    SizedBox(width: compact ? 5 : 6),
+                    if (constraints.hasBoundedWidth)
+                      Flexible(child: textWidget)
+                    else
+                      textWidget,
+                    if (showReadyDot) ...[
+                      SizedBox(width: compact ? 5 : 6),
+                      Container(
+                        width: 1,
+                        height: compact ? 8 : 9,
+                        color: accent.withValues(alpha: 0.28),
+                      ),
+                      SizedBox(width: compact ? 5 : 6),
+                      Tooltip(
+                        message: 'Next track pre-buffered and ready',
+                        child: Container(
+                          width: dotSize,
+                          height: dotSize,
+                          decoration: BoxDecoration(
+                            color: p.tealOffline,
+                            shape: BoxShape.circle,
+                            boxShadow: p.isDark
+                                ? [
+                                    BoxShadow(
+                                      color: p.tealOffline.withValues(
+                                        alpha: 0.55,
+                                      ),
+                                      blurRadius: 4,
+                                    ),
+                                  ]
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
     );
   }
 }
@@ -864,6 +1018,7 @@ class ThemeToggleButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = context.muse;
+    final tight = compact && MediaQuery.sizeOf(context).width < 380;
     return ValueListenableBuilder<ThemeMode>(
       valueListenable: controller.themeModeNotifier,
       builder: (_, mode, _) => IconButton(
@@ -871,6 +1026,13 @@ class ThemeToggleButton extends StatelessWidget {
             ? 'Switch to Alabaster Daylight'
             : 'Switch to Dark Studio',
         visualDensity: compact ? VisualDensity.compact : null,
+        constraints: tight
+            ? const BoxConstraints(minWidth: 36, minHeight: 36)
+            : null,
+        padding: tight ? const EdgeInsets.all(6) : null,
+        style: tight
+            ? const ButtonStyle(tapTargetSize: MaterialTapTargetSize.shrinkWrap)
+            : null,
         icon: Icon(
           mode == ThemeMode.dark
               ? Icons.light_mode_outlined
@@ -949,9 +1111,7 @@ class ABLoopPillButton extends StatelessWidget {
       onTap: () {
         final msg = controller.toggleABLoop();
         if (msg != null) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text(msg), duration: const Duration(seconds: 2)),
-          );
+          showMuseSnackBar(context, msg, duration: const Duration(seconds: 2));
         }
       },
     );

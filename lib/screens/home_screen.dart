@@ -581,6 +581,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                     Text(
                                       '${item.tracks.length} ${item.tracks.length == 1 ? 'track' : 'tracks'}',
                                       maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
                                       style: Theme.of(ctx).textTheme.labelSmall
                                           ?.copyWith(fontSize: 11),
                                     ),
@@ -1220,6 +1221,8 @@ class _AlbumCardItemState extends State<_AlbumCardItem> {
   @override
   Widget build(BuildContext context) {
     final p = context.muse;
+    final reduce = MediaQuery.disableAnimationsOf(context);
+    final animDur = reduce ? Duration.zero : MuseMotion.fast;
     final c = widget.controller;
     final entry = widget.entry;
     final isStream = entry.startsWith('TITLE:') || isTempStreamCachePath(entry);
@@ -1246,7 +1249,7 @@ class _AlbumCardItemState extends State<_AlbumCardItem> {
             ? 'Pause ${parsed.title}'
             : 'Play ${parsed.title}',
         child: AnimatedContainer(
-          duration: MuseMotion.fast,
+          duration: animDur,
           curve: MuseMotion.easeOut,
           width: 152,
           padding: const EdgeInsets.all(8),
@@ -1271,12 +1274,12 @@ class _AlbumCardItemState extends State<_AlbumCardItem> {
                     bottom: 8,
                     child: AnimatedOpacity(
                       opacity: _hovered || isCurrent ? 1.0 : 0.0,
-                      duration: MuseMotion.fast,
+                      duration: animDur,
                       child: AnimatedSlide(
                         offset: _hovered || isCurrent
                             ? Offset.zero
                             : const Offset(0, 0.2),
-                        duration: MuseMotion.fast,
+                        duration: animDur,
                         curve: MuseMotion.easeOut,
                         child: Container(
                           width: 38,
@@ -1357,6 +1360,9 @@ class _QuickAccessTileState extends State<_QuickAccessTile> {
   @override
   Widget build(BuildContext context) {
     final p = context.muse;
+    final animDur = MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : MuseMotion.fast;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -1377,7 +1383,7 @@ class _QuickAccessTileState extends State<_QuickAccessTile> {
                     const SizedBox(width: 11),
                     Expanded(
                       child: AnimatedPadding(
-                        duration: MuseMotion.fast,
+                        duration: animDur,
                         curve: MuseMotion.easeOut,
                         padding: EdgeInsets.only(
                           top: 4,
@@ -1418,7 +1424,7 @@ class _QuickAccessTileState extends State<_QuickAccessTile> {
                       ignoring: !_hovered,
                       child: AnimatedOpacity(
                         opacity: _hovered ? 1.0 : 0.0,
-                        duration: MuseMotion.fast,
+                        duration: animDur,
                         child: ScaleOnPress(
                           onTap: widget.onQuickPlay,
                           semanticLabel: 'Play ${widget.title}',

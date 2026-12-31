@@ -110,7 +110,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              'Progressive streaming starts in under a second at your chosen bitrate.',
+                              'Target bitrate for progressive streams.',
                               style: Theme.of(ctx).textTheme.bodySmall,
                             ),
                             const SizedBox(height: 10),
@@ -131,9 +131,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                       Divider(height: 1, color: p.border),
                       SwitchListTile(
+                        dense: true,
+                        title: const Text('Adaptive stream resilience'),
+                        subtitle: const Text(
+                          'Steps down bitrate on weak connections to prevent stalls.',
+                        ),
+                        value: c.adaptiveQualityEnabled,
+                        onChanged: (_) => c.toggleAdaptiveQuality(),
+                      ),
+                      Divider(height: 1, color: p.border),
+                      SwitchListTile(
+                        dense: true,
+                        title: const Text('Pre-buffer next track'),
+                        subtitle: const Text(
+                          'Warms the next song in RAM for gapless transitions.',
+                        ),
+                        value: c.prebufferNextEnabled,
+                        onChanged: (_) => c.togglePrebufferNext(),
+                      ),
+                      Divider(height: 1, color: p.border),
+                      SwitchListTile(
+                        dense: true,
                         title: const Text('Stream volume balance'),
                         subtitle: const Text(
-                          'Applies a balanced gain trim to streamed tracks so transitions with offline files feel smoother.',
+                          'Balances stream gain to match offline files smoothly.',
                         ),
                         value: c.loudnessNormEnabled,
                         onChanged: (_) => c.toggleLoudnessNorm(),
@@ -310,15 +331,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
                                   Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
                                     children: [
-                                      Text(
-                                        'Storage usage',
-                                        style: Theme.of(ctx)
-                                            .textTheme
-                                            .titleMedium,
+                                      Expanded(
+                                        child: Text(
+                                          'Storage usage',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(ctx)
+                                              .textTheme
+                                              .titleMedium,
+                                        ),
                                       ),
+                                      const SizedBox(width: 8),
                                       Text(
                                         StorageUsageReport.formatBytes(
                                           _storage!.totalBytes,
@@ -326,6 +350,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                         style: TextStyle(
                                           color: p.amberAccent,
                                           fontWeight: FontWeight.w700,
+                                          fontFeatures: const [
+                                            FontFeature.tabularFigures(),
+                                          ],
                                         ),
                                       ),
                                     ],
@@ -555,14 +582,20 @@ Future<void> showEqualizerSheet(
                       Row(
                         children: [
                           SizedBox(
-                            width: 52,
-                            child: Text(
-                              i < eq.bandFreqsHz.length
-                                  ? (eq.bandFreqsHz[i] >= 1000
-                                        ? '${(eq.bandFreqsHz[i] / 1000).toStringAsFixed(1)}k'
-                                        : '${eq.bandFreqsHz[i]}Hz')
-                                  : 'B${i + 1}',
-                              style: Theme.of(ctx).textTheme.labelSmall,
+                            width: 54,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                i < eq.bandFreqsHz.length
+                                    ? (eq.bandFreqsHz[i] >= 1000
+                                          ? '${(eq.bandFreqsHz[i] / 1000).toStringAsFixed(1)}k'
+                                          : '${eq.bandFreqsHz[i]}Hz')
+                                    : 'B${i + 1}',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: Theme.of(ctx).textTheme.labelSmall,
+                              ),
                             ),
                           ),
                           Expanded(
@@ -579,11 +612,17 @@ Future<void> showEqualizerSheet(
                             ),
                           ),
                           SizedBox(
-                            width: 44,
-                            child: Text(
-                              '${(eq.bandLevels[i] / 100).toStringAsFixed(1)}dB',
-                              textAlign: TextAlign.right,
-                              style: Theme.of(ctx).textTheme.labelSmall,
+                            width: 50,
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerRight,
+                              child: Text(
+                                '${(eq.bandLevels[i] / 100).toStringAsFixed(1)}dB',
+                                maxLines: 1,
+                                softWrap: false,
+                                textAlign: TextAlign.right,
+                                style: Theme.of(ctx).textTheme.labelSmall,
+                              ),
                             ),
                           ),
                         ],
@@ -592,10 +631,16 @@ Future<void> showEqualizerSheet(
                     Row(
                       children: [
                         SizedBox(
-                          width: 52,
-                          child: Text(
-                            'Bass',
-                            style: Theme.of(ctx).textTheme.labelSmall,
+                          width: 54,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              'Bass',
+                              maxLines: 1,
+                              softWrap: false,
+                              style: Theme.of(ctx).textTheme.labelSmall,
+                            ),
                           ),
                         ),
                         Expanded(
@@ -609,11 +654,17 @@ Future<void> showEqualizerSheet(
                           ),
                         ),
                         SizedBox(
-                          width: 44,
-                          child: Text(
-                            '${(eq.bassStrength / 10).round()}%',
-                            textAlign: TextAlign.right,
-                            style: Theme.of(ctx).textTheme.labelSmall,
+                          width: 50,
+                          child: FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerRight,
+                            child: Text(
+                              '${(eq.bassStrength / 10).round()}%',
+                              maxLines: 1,
+                              softWrap: false,
+                              textAlign: TextAlign.right,
+                              style: Theme.of(ctx).textTheme.labelSmall,
+                            ),
                           ),
                         ),
                       ],

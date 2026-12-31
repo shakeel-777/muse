@@ -2,9 +2,12 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+import '../theme/muse_theme.dart';
+
 /// Restrained, GPU-painted studio acoustic aura behind Now Playing artwork.
 /// Gently breathes and shifts harmonics strictly while audio is playing,
-/// respecting reduced-motion accessibility settings.
+/// painting directly off the AnimationController with zero widget rebuilds
+/// and respecting reduced-motion accessibility settings.
 class AmbientStageVisualizer extends StatefulWidget {
   final bool isPlaying;
   final Color primaryColor;
@@ -68,21 +71,22 @@ class _AmbientStageVisualizerState extends State<AmbientStageVisualizer>
   Widget build(BuildContext context) {
     final reduce = MediaQuery.disableAnimationsOf(context);
     if (reduce || !widget.isPlaying) {
-      return SizedBox(width: widget.size, height: widget.size);
+      return IgnorePointer(
+        child: SizedBox(width: widget.size, height: widget.size),
+      );
     }
+    final isDark = context.muse.isDark;
     return IgnorePointer(
       child: RepaintBoundary(
         child: SizedBox(
           width: widget.size,
           height: widget.size,
-          child: AnimatedBuilder(
-            animation: _ctrl,
-            builder: (_, _) => CustomPaint(
-              painter: _AmbientRingPainter(
-                phase: _ctrl.value * 2 * math.pi,
-                primary: widget.primaryColor,
-                secondary: widget.secondaryColor,
-              ),
+          child: CustomPaint(
+            painter: _AmbientRingPainter(
+              animation: _ctrl,
+              primary: widget.primaryColor,
+              secondary: widget.secondaryColor,
+              isDark: isDark,
             ),
           ),
         ),
@@ -92,23 +96,28 @@ class _AmbientStageVisualizerState extends State<AmbientStageVisualizer>
 }
 
 class _AmbientRingPainter extends CustomPainter {
-  final double phase;
+  final Animation<double> animation;
   final Color primary;
   final Color secondary;
+  final bool isDark;
+  final Path _ringPath = Path();
+  final Paint _strokePaint = Paint()..style = PaintingStyle.stroke;
 
   _AmbientRingPainter({
-    required this.phase,
+    required this.animation,
     required this.primary,
     required this.secondary,
-  });
+    required this.isDark,
+  }) : super(repaint: animation);
 
   @override
   void paint(Canvas canvas, Size size) {
+    final phase = animation.value * 2 * math.pi;
     final center = Offset(size.width / 2, size.height / 2);
     final baseR = math.min(size.width, size.height) * 0.44;
 
     for (int ring = 0; ring < 3; ring++) {
-      final path = Path();
+      _ringPath.reset();
       final rBase = baseR + ring * 10.0;
       const samples = 48;
       for (int i = 0; i <= samples; i++) {
@@ -118,30 +127,36 @@ class _AmbientRingPainter extends CustomPainter {
                 4.0 +
             math.cos(theta * 5 - phase * 1.5) * 2.5;
         final r = rBase + harmonic;
-        final pt = Offset(
-          center.dx + r * math.cos(theta),
-          center.dy + r * math.sin(theta),
-        );
+        final dx = center.dx + r * math.cos(theta);
+        final dy = center.dy + r * math.sin(theta);
         if (i == 0) {
-          path.moveTo(pt.dx, pt.dy);
+          _ringPath.moveTo(dx, dy);
         } else {
-          path.lineTo(pt.dx, pt.dy);
+          _ringPath.lineTo(dx, dy);
         }
       }
-      path.close();
+      _ringPath.close();
 
-      final color = Color.lerp(primary, secondary, ring / 2.5)!;
-      final paint = Paint()
-        ..style = PaintingStyle.stroke
+      final color = Color.lerp(
+        primary,
+        secondary,
+        isDark ? ring / 2.5 : ring / 4.0,
+      )!;
+      final baseAlpha = isDark ? 0.25 : 0.21;
+      final stepAlpha = isDark ? 0.06 : 0.05;
+      _strokePaint
         ..strokeWidth = ring == 0 ? 1.6 : 1.1
-        ..color = color.withValues(alpha: 0.24 - ring * 0.06);
-      canvas.drawPath(path, paint);
+        ..color = color.withValues(
+          alpha: (baseAlpha - ring * stepAlpha).clamp(0.05, 0.35),
+        );
+      canvas.drawPath(_ringPath, _strokePaint);
     }
   }
 
   @override
   bool shouldRepaint(_AmbientRingPainter old) =>
-      old.phase != phase ||
+      old.animation != animation ||
       old.primary != primary ||
-      old.secondary != secondary;
+      old.secondary != secondary ||
+      old.isDark != isDark;
 }

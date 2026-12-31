@@ -94,6 +94,12 @@ class MuseController extends ChangeNotifier {
   /// 5x/sec full-app widget rebuilds during playback.
   final ValueNotifier<Duration> positionNotifier = ValueNotifier(Duration.zero);
 
+  /// Live buffered progress fraction (0.0..1.0) isolated from [notifyListeners]
+  /// so waveform and mini-player bars repaint without full screen rebuilds.
+  final ValueNotifier<double> _bufferedFractionNotifier = ValueNotifier(0.0);
+  ValueNotifier<double> get bufferedFractionNotifier =>
+      _bufferedFractionNotifier;
+
   /// Isolated theme mode notifier so [MaterialApp] only rebuilds on theme toggle.
   final ValueNotifier<ThemeMode> themeModeNotifier = ValueNotifier(
     ThemeMode.dark,
@@ -151,7 +157,18 @@ class MuseController extends ChangeNotifier {
   bool _autoplayEnabled = true;
   bool _autoplayFetching = false;
   StreamQuality _streamQuality = StreamQuality.balanced;
+  bool _adaptiveQualityEnabled = true;
+  bool _prebufferNextEnabled = true;
   bool _loudnessNormEnabled = true;
+  StreamQuality? _activeStreamQuality;
+  int? _activeStreamBitrateKbps;
+  bool _playingFromTempCache = false;
+  bool _adaptiveSteppedDown = false;
+  bool _proxyBufferListenerBound = false;
+  int _lastStreamBufferBand = 0;
+  final Set<String> _warmTempVideoIds = {};
+  int? _plannedShuffleLocalNext;
+  int? _plannedShuffleStreamNext;
   List<String> _extraMusicFolders = [];
   NativeEqState _eqState = const NativeEqState();
   bool _onboardingDismissed = false;
@@ -295,6 +312,9 @@ class MuseController extends ChangeNotifier {
   bool _resumeAfterAudioInterruption = false;
   bool _audioDucked = false;
   bool _seekInFlight = false;
+  bool _startSeekInFlight = false;
+  bool _handlingComplete = false;
+  DateTime _trackStartedAt = DateTime.fromMillisecondsSinceEpoch(0);
   Duration? _pendingSeekTarget;
   Duration? _pendingStartSeek;
   DateTime? _seekGuardUntil;
@@ -332,10 +352,15 @@ class MuseController extends ChangeNotifier {
   bool get hasNextTrack =>
       (_localQueue.isNotEmpty &&
           (_localQueueIndex + 1 < _localQueue.length ||
+              (_shuffle && _localQueue.length > 1) ||
               _repeat ||
+              (_autoplayEnabled && !_isOffline) ||
               _djActive)) ||
       (_streamQueue.isNotEmpty &&
-          (_streamQueueIndex + 1 < _streamQueue.length || _repeat));
+          (_streamQueueIndex + 1 < _streamQueue.length ||
+              (_shuffle && _streamQueue.length > 1) ||
+              _repeat ||
+              (_autoplayEnabled && !_isOffline)));
   String? get playbackError => _playbackError;
   bool get hasTrack => _nowPlayingTitle != null;
   bool get isStreamMode =>
@@ -351,7 +376,137 @@ class MuseController extends ChangeNotifier {
   int get crossfadeSeconds => _crossfadeSeconds;
   bool get autoplayEnabled => _autoplayEnabled;
   StreamQuality get streamQuality => _streamQuality;
+  bool get adaptiveQualityEnabled => _adaptiveQualityEnabled;
+  bool get prebufferNextEnabled => _prebufferNextEnabled;
   bool get loudnessNormEnabled => _loudnessNormEnabled;
+
+  StreamQuality _resolveEffectiveStreamQuality() {
+    if (!_adaptiveQualityEnabled) return _streamQuality;
+    return LocalStreamProxy.instance.effectiveQualityFor(_streamQuality);
+  }
+
+  static int _nominalBitrateKbps(StreamQuality quality) {
+    switch (quality) {
+      case StreamQuality.dataSaver:
+        return 64;
+      case StreamQuality.balanced:
+        return 128;
+      case StreamQuality.high:
+        return 160;
+    }
+  }
+
+  bool _isVideoWarmOrCached(String videoId) {
+    if (videoId.isEmpty) return false;
+    if (_warmTempVideoIds.contains(videoId)) return true;
+    final effQ = _resolveEffectiveStreamQuality();
+    if (LocalStreamProxy.instance.hasWarmHead(videoId, effQ)) return true;
+    if (effQ != _streamQuality &&
+        LocalStreamProxy.instance.hasWarmHead(videoId, _streamQuality)) {
+      return true;
+    }
+    return false;
+  }
+
+  /// True when the immediate next track is already local, cached in temp storage,
+  /// or has a warm RAM head in [LocalStreamProxy] for zero-gap playback.
+  /// Pure O(1) in-memory check (zero synchronous disk I/O in widget builds).
+  bool get isNextTrackReady {
+    if (!hasTrack) return false;
+    if (_localQueue.isNotEmpty) {
+      int? nextIdx;
+      if (_localQueueIndex < 0 || _localQueueIndex >= _localQueue.length) {
+        nextIdx = 0;
+      } else if (_djActive) {
+        final cand = _localQueueIndex + 1;
+        nextIdx = cand < _localQueue.length ? cand : null;
+      } else if (_repeat) {
+        nextIdx = _localQueueIndex;
+      } else if (_shuffle) {
+        if (_localQueue.length == 1) {
+          nextIdx = 0;
+        } else if (_plannedShuffleLocalNext != null &&
+            _plannedShuffleLocalNext! >= 0 &&
+            _plannedShuffleLocalNext! < _localQueue.length &&
+            _plannedShuffleLocalNext != _localQueueIndex) {
+          nextIdx = _plannedShuffleLocalNext;
+        }
+      } else {
+        final cand = _localQueueIndex + 1;
+        nextIdx = cand < _localQueue.length ? cand : null;
+      }
+      if (nextIdx == null || nextIdx < 0 || nextIdx >= _localQueue.length) {
+        return false;
+      }
+      final nextEntry = _localQueue[nextIdx];
+      if (!nextEntry.startsWith('TITLE:') && !nextEntry.startsWith('STREAM:')) {
+        if (_knownLibraryPaths.contains(nextEntry)) return true;
+        if (isTempStreamCachePath(nextEntry)) return false;
+        return nextEntry.isNotEmpty;
+      }
+      if (nextEntry.startsWith('TITLE:')) {
+        final q = nextEntry.substring(6).trim();
+        if (findLocalMatchForQuery(q) != null) return true;
+        final cachedVideo = YouTubeService.lookupCachedVideoForQuery(q);
+        if (cachedVideo == null) return false;
+        return _isVideoWarmOrCached(cachedVideo.id.value);
+      }
+      return false;
+    }
+    if (_streamQueue.isNotEmpty) {
+      int? nextIdx;
+      if (_streamQueueIndex < 0 || _streamQueueIndex >= _streamQueue.length) {
+        nextIdx = 0;
+      } else if (_repeat) {
+        nextIdx = _streamQueueIndex;
+      } else if (_shuffle) {
+        if (_streamQueue.length == 1) {
+          nextIdx = 0;
+        } else if (_plannedShuffleStreamNext != null &&
+            _plannedShuffleStreamNext! >= 0 &&
+            _plannedShuffleStreamNext! < _streamQueue.length &&
+            _plannedShuffleStreamNext != _streamQueueIndex) {
+          nextIdx = _plannedShuffleStreamNext;
+        }
+      } else {
+        final cand = _streamQueueIndex + 1;
+        nextIdx = cand < _streamQueue.length ? cand : null;
+      }
+      if (nextIdx == null || nextIdx < 0 || nextIdx >= _streamQueue.length) {
+        return false;
+      }
+      final nextVideo = _streamQueue[nextIdx];
+      if (isVideoDownloaded(nextVideo)) return true;
+      return _isVideoWarmOrCached(nextVideo.id.value);
+    }
+    return false;
+  }
+
+  /// Concise studio signal and buffer status label for Now Playing and Dock badges.
+  String get streamHealthLabel {
+    if (!hasTrack) return '';
+    if (_waitingForNetworkResume) return 'Waiting for network';
+    if (_recoveringStream) return 'Reconnecting';
+    if (_isBuffering) return 'Buffering';
+    if (!_isCurrentTrackStream) return 'Offline · Local';
+
+    final effectiveQ = _activeStreamQuality ?? _resolveEffectiveStreamQuality();
+    final kbps = _activeStreamBitrateKbps ?? _nominalBitrateKbps(effectiveQ);
+    if (_adaptiveSteppedDown ||
+        (_adaptiveQualityEnabled &&
+            effectiveQ == StreamQuality.dataSaver &&
+            _streamQuality != StreamQuality.dataSaver)) {
+      return 'Auto Saver · ${kbps}k';
+    }
+    if (_playingFromTempCache || _bufferedFractionNotifier.value >= 0.85) {
+      return 'Buffered · ${kbps}k';
+    }
+    if (_bufferedFractionNotifier.value > 0.0) {
+      return 'Streaming · ${kbps}k';
+    }
+    return 'Stream · ${kbps}k';
+  }
+
   List<String> get extraMusicFolders => List.unmodifiable(_extraMusicFolders);
   NativeEqState get eqState => _eqState;
   bool get onboardingDismissed => _onboardingDismissed;
@@ -997,6 +1152,8 @@ class MuseController extends ChangeNotifier {
           orElse: () => StreamQuality.balanced,
         );
       }
+      _adaptiveQualityEnabled = prefs.getBool('pref_adaptive_quality') ?? true;
+      _prebufferNextEnabled = prefs.getBool('pref_prebuffer_next') ?? true;
       _loudnessNormEnabled = prefs.getBool('pref_loudness_norm') ?? true;
       _extraMusicFolders = List<String>.from(
         prefs.getStringList('extra_music_folders') ?? const [],
@@ -1040,6 +1197,11 @@ class MuseController extends ChangeNotifier {
         positionNotifier.value = _savedResumePosition;
         _duration = Duration(milliseconds: savedDurMs.clamp(0, 86400000));
         _needsResumeLoad = true;
+        _playingFromTempCache = false;
+        _activeStreamQuality = null;
+        _activeStreamBitrateKbps = null;
+        _adaptiveSteppedDown = false;
+        _bufferedFractionNotifier.value = _isCurrentTrackStream ? 0.0 : 1.0;
         _extractPalette(lastEntry);
       }
 
@@ -1059,6 +1221,81 @@ class MuseController extends ChangeNotifier {
       v *= 0.30;
     }
     return v.clamp(0.0, 1.0);
+  }
+
+  static int _bufferBandFor(double fraction) {
+    if (fraction >= 0.85) return 2;
+    if (fraction > 0.0) return 1;
+    return 0;
+  }
+
+  void _onProxyBufferProgress() {
+    if (_disposed ||
+        !_isCurrentTrackStream ||
+        _playingFromTempCache ||
+        !hasTrack) {
+      return;
+    }
+    final v = LocalStreamProxy.instance.bufferProgressNotifier.value.clamp(
+      0.0,
+      1.0,
+    );
+    if ((_bufferedFractionNotifier.value - v).abs() >= 0.005 ||
+        (v >= 0.999 && _bufferedFractionNotifier.value < 1.0) ||
+        (v == 0.0 && _bufferedFractionNotifier.value != 0.0)) {
+      _bufferedFractionNotifier.value = v;
+      audioHandler?.syncBufferedPosition();
+    }
+    final band = _bufferBandFor(v);
+    if (band != _lastStreamBufferBand) {
+      _lastStreamBufferBand = band;
+      notifyListeners();
+    }
+  }
+
+  void _syncProxyActiveTrack({
+    String? videoId,
+    StreamQuality? quality,
+    bool isLocalOrCached = false,
+  }) {
+    final q = quality ?? _activeStreamQuality ?? _streamQuality;
+    if (isLocalOrCached) {
+      final frac = hasTrack ? 1.0 : 0.0;
+      _lastStreamBufferBand = _bufferBandFor(frac);
+      _bufferedFractionNotifier.value = frac;
+      if (enableAudio) {
+        LocalStreamProxy.instance.setActiveTrackKey(null, q);
+      }
+      return;
+    }
+    if (videoId == null || videoId.isEmpty) {
+      _lastStreamBufferBand = 0;
+      _bufferedFractionNotifier.value = 0.0;
+      if (enableAudio) {
+        LocalStreamProxy.instance.setActiveTrackKey(null, q);
+      }
+      return;
+    }
+    if (enableAudio) {
+      LocalStreamProxy.instance.setActiveTrackKey(videoId, q);
+    }
+    final frac = LocalStreamProxy.instance
+        .bufferedFractionFor(videoId, q)
+        .clamp(0.0, 1.0);
+    _bufferedFractionNotifier.value = frac;
+    _lastStreamBufferBand = _bufferBandFor(frac);
+  }
+
+  void _onNextTrackChanged() {
+    _plannedShuffleLocalNext = null;
+    _plannedShuffleStreamNext = null;
+    if (enableAudio &&
+        _prebufferNextEnabled &&
+        isPlaying &&
+        !_isBuffering &&
+        !_recoveringStream) {
+      _schedulePrefetchNextTrack();
+    }
   }
 
   void _syncWakeLock({bool forceRefresh = false}) {
@@ -1107,7 +1344,12 @@ class MuseController extends ChangeNotifier {
               }
               break;
             case audio_session.AudioInterruptionType.pause:
-              final wasActive = isPlaying || _isBuffering || _recoveringStream;
+              final wasActive =
+                  isPlaying ||
+                  _isBuffering ||
+                  _recoveringStream ||
+                  _trackTransitioning ||
+                  _crossfadeActive;
               _interruptedByAudioFocus = true;
               _resumeAfterAudioInterruption = wasActive;
               if (wasActive) {
@@ -1119,7 +1361,11 @@ class MuseController extends ChangeNotifier {
             case audio_session.AudioInterruptionType.unknown:
               _interruptedByAudioFocus = true;
               _resumeAfterAudioInterruption = false;
-              if (isPlaying || _isBuffering || _recoveringStream) {
+              if (isPlaying ||
+                  _isBuffering ||
+                  _recoveringStream ||
+                  _trackTransitioning ||
+                  _crossfadeActive) {
                 unawaited(
                   pausePlayback(fadeOut: false, preserveInterruption: true),
                 );
@@ -1155,7 +1401,11 @@ class MuseController extends ChangeNotifier {
       _noisySub = session.becomingNoisyEventStream.listen((_) {
         if (_disposed) return;
         _resumeAfterAudioInterruption = false;
-        if (isPlaying || _isBuffering || _recoveringStream) {
+        if (isPlaying ||
+            _isBuffering ||
+            _recoveringStream ||
+            _trackTransitioning ||
+            _crossfadeActive) {
           unawaited(pausePlayback(fadeOut: false));
         }
       });
@@ -1193,6 +1443,9 @@ class MuseController extends ChangeNotifier {
     final targetVol = _effectiveVolume(forStream: forStream);
     final hasSeek = initialPosition != null && initialPosition > Duration.zero;
     if (source is DeviceFileSource || !hasSeek) {
+      if (source is DeviceFileSource && hasSeek) {
+        _seekGuardUntil = DateTime.now().add(const Duration(milliseconds: 550));
+      }
       await player.setVolume(targetVol);
       await player
           .play(
@@ -1202,36 +1455,67 @@ class MuseController extends ChangeNotifier {
                 : null,
           )
           .timeout(timeout);
+      if (source is DeviceFileSource &&
+          hasSeek &&
+          !_disposed &&
+          _playRequestId == reqId) {
+        positionNotifier.value = initialPosition;
+        _lastObservedPlayPos = initialPosition;
+        _lastPosAdvanceAt = DateTime.now();
+      }
       return;
     }
 
-    // Stream start with non-zero resume position: start muted -> wait for duration -> seek -> unmute.
-    await player.setVolume(0.0);
-    await player.play(source).timeout(timeout);
-    if (_disposed || _playRequestId != reqId) return;
-
-    Duration? nativeDur;
-    for (int i = 0; i < 6; i++) {
-      nativeDur = await player.getDuration();
-      if (nativeDur != null && nativeDur > Duration.zero) break;
-      await Future<void>.delayed(const Duration(milliseconds: 120));
-      if (_disposed || _playRequestId != reqId) return;
-    }
-    var target = initialPosition;
-    if (nativeDur != null && nativeDur > Duration.zero) {
-      final safeMax = (nativeDur.inMilliseconds - 1000).clamp(
-        0,
-        nativeDur.inMilliseconds,
-      );
-      target = Duration(
-        milliseconds: initialPosition.inMilliseconds.clamp(0, safeMax),
-      );
-    }
+    // Stream start with non-zero resume position: lock position guard so initial
+    // 0:00 native ticks never clobber resume position -> start muted -> wait for
+    // duration -> seek (with retry) -> unmute cleanly.
+    _startSeekInFlight = true;
+    _seekGuardUntil = DateTime.now().add(const Duration(seconds: 7));
     try {
-      await player.seek(target).timeout(const Duration(seconds: 5));
-    } catch (_) {}
-    if (_disposed || _playRequestId != reqId) return;
-    await player.setVolume(_effectiveVolume(forStream: forStream));
+      await player.setVolume(0.0);
+      await player.play(source).timeout(timeout);
+      if (_disposed || _playRequestId != reqId) return;
+
+      Duration? nativeDur;
+      for (int i = 0; i < 8; i++) {
+        nativeDur = await player.getDuration();
+        if (nativeDur != null && nativeDur > Duration.zero) break;
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        if (_disposed || _playRequestId != reqId) return;
+      }
+      var target = initialPosition;
+      if (nativeDur != null && nativeDur > Duration.zero) {
+        final safeMax = (nativeDur.inMilliseconds - 1000).clamp(
+          0,
+          nativeDur.inMilliseconds,
+        );
+        target = Duration(
+          milliseconds: initialPosition.inMilliseconds.clamp(0, safeMax),
+        );
+      }
+      bool sought = false;
+      for (int attempt = 0; attempt < 2 && !sought; attempt++) {
+        try {
+          await player.seek(target).timeout(const Duration(seconds: 5));
+          sought = true;
+        } catch (_) {
+          if (attempt == 0) {
+            await Future<void>.delayed(const Duration(milliseconds: 250));
+            if (_disposed || _playRequestId != reqId) return;
+          }
+        }
+      }
+      if (_disposed || _playRequestId != reqId) return;
+      positionNotifier.value = target;
+      _lastObservedPlayPos = target;
+      _lastPosAdvanceAt = DateTime.now();
+      _seekGuardUntil = DateTime.now().add(const Duration(milliseconds: 500));
+      await player.setVolume(_effectiveVolume(forStream: forStream));
+    } finally {
+      if (_playRequestId == reqId || _disposed) {
+        _startSeekInFlight = false;
+      }
+    }
   }
 
   /// Performs a true zero-glitch A/B deck swap after crossfade completes:
@@ -1259,12 +1543,15 @@ class MuseController extends ChangeNotifier {
 
     _stateSub = p.onPlayerStateChanged.listen((s) {
       _playerState = s;
-      if (s == PlayerState.playing) {
+      if (s == PlayerState.playing && !_startSeekInFlight) {
         _isBuffering = false;
         _bufferingStartedAt = null;
         _waitingForNetworkResume = false;
         _lastPosAdvanceAt = DateTime.now();
-        _lastObservedPlayPos = positionNotifier.value;
+        if (positionNotifier.value > Duration.zero ||
+            _lastObservedPlayPos == Duration.zero) {
+          _lastObservedPlayPos = positionNotifier.value;
+        }
       }
       _syncWakeLock();
       notifyListeners();
@@ -1280,6 +1567,11 @@ class MuseController extends ChangeNotifier {
 
     _posSub = p.onPositionChanged.listen((pos) {
       if (_seekInFlight ||
+          _startSeekInFlight ||
+          _recoveringStream ||
+          _trackTransitioning ||
+          (_isBuffering && _playerState != PlayerState.playing) ||
+          (_playerState == PlayerState.stopped && pos == Duration.zero) ||
           (_seekGuardUntil != null &&
               DateTime.now().isBefore(_seekGuardUntil!))) {
         return;
@@ -1367,17 +1659,33 @@ class MuseController extends ChangeNotifier {
               _crossfadeTriggeredReqId = _playRequestId;
               _maybeCrossfadeLocalOrTitle(_localQueue[nextIdx], nextIdx);
             }
-          } else if (_streamQueue.isNotEmpty && !_shuffle) {
-            final nextIdx = _streamQueueIndex + 1;
-            if (nextIdx < _streamQueue.length) {
+          } else if (_streamQueue.isNotEmpty) {
+            final nextIdx = _nextStreamIndex();
+            if (nextIdx != null &&
+                nextIdx >= 0 &&
+                nextIdx < _streamQueue.length) {
               final nextVideo = _streamQueue[nextIdx];
-              final direct = YouTubeService.cachedDirectStreamFor(
+              final effQ = _resolveEffectiveStreamQuality();
+              var crossfadeQ = effQ;
+              var direct = YouTubeService.cachedDirectStreamFor(
                 nextVideo.id.value,
-                quality: _streamQuality,
+                quality: effQ,
               );
+              if (direct == null && effQ != _streamQuality) {
+                direct = YouTubeService.cachedDirectStreamFor(
+                  nextVideo.id.value,
+                  quality: _streamQuality,
+                );
+                if (direct != null) crossfadeQ = _streamQuality;
+              }
               if (direct != null) {
                 _crossfadeTriggeredReqId = _playRequestId;
-                _doCrossfadeStreamVideo(nextVideo, nextIdx, direct);
+                _doCrossfadeStreamVideo(
+                  nextVideo,
+                  nextIdx,
+                  direct,
+                  quality: crossfadeQ,
+                );
               }
             }
           }
@@ -1400,7 +1708,7 @@ class MuseController extends ChangeNotifier {
   }
 
   Future<void> _handlePlayerComplete() async {
-    if (_disposed) return;
+    if (_disposed || _handlingComplete) return;
     if (_crossfadeActive) {
       _deckACompletedDuringCrossfade = true;
       return;
@@ -1415,53 +1723,61 @@ class MuseController extends ChangeNotifier {
             const Duration(seconds: 3)) {
       return;
     }
-    if (_sleepEndOfTrack) {
-      _sleepEndOfTrack = false;
-      await pausePlayback();
-      notifyListeners();
-      return;
-    }
-    final reqId = _playRequestId;
-    var curPos = positionNotifier.value > _lastObservedPlayPos
-        ? positionNotifier.value
-        : _lastObservedPlayPos;
-    // Query live native position once before declaring premature EOF (guards against
-    // any throttled position tick during background/screen-off completion).
-    if (_isCurrentTrackStream &&
-        _currentStreamVideo != null &&
-        _duration.inSeconds >= 20 &&
-        (_duration - curPos).inSeconds > 8) {
-      try {
-        final live = await player.getCurrentPosition().timeout(
-          const Duration(milliseconds: 800),
-          onTimeout: () => null,
+    _handlingComplete = true;
+    try {
+      if (_sleepEndOfTrack) {
+        _sleepEndOfTrack = false;
+        await pausePlayback();
+        notifyListeners();
+        return;
+      }
+      final reqId = _playRequestId;
+      var curPos = positionNotifier.value > _lastObservedPlayPos
+          ? positionNotifier.value
+          : _lastObservedPlayPos;
+      // Query live native position once before declaring premature EOF (guards against
+      // any throttled position tick during background/screen-off completion).
+      if (_isCurrentTrackStream &&
+          _currentStreamVideo != null &&
+          _duration.inSeconds >= 20 &&
+          (_duration - curPos).inSeconds > 8) {
+        try {
+          final live = await player.getCurrentPosition().timeout(
+            const Duration(milliseconds: 800),
+            onTimeout: () => null,
+          );
+          if (_disposed || _playRequestId != reqId) return;
+          if (live != null && live > curPos) {
+            curPos = live;
+            _lastObservedPlayPos = live;
+            positionNotifier.value = live;
+          }
+        } catch (_) {}
+      }
+      if (_disposed || _playRequestId != reqId) return;
+      // Detect premature mid-song (or early-chunk) network EOF on streams and
+      // recover in place from the exact timestamp instead of skipping or restarting at 0:00.
+      final playedLongEnough =
+          curPos.inMilliseconds >= 500 ||
+          DateTime.now().difference(_trackStartedAt).inSeconds >= 2;
+      if (_isCurrentTrackStream &&
+          _currentStreamVideo != null &&
+          _duration.inSeconds >= 20 &&
+          playedLongEnough &&
+          (_duration - curPos).inSeconds > 8 &&
+          _streamRecoveryAttempts < 3) {
+        unawaited(
+          _handleNativeAudioError(
+            'Stream ended prematurely at ${formatDuration(curPos)}',
+            resumePosOverride: curPos,
+          ),
         );
-        if (_disposed || _playRequestId != reqId) return;
-        if (live != null && live > curPos) {
-          curPos = live;
-          _lastObservedPlayPos = live;
-          positionNotifier.value = live;
-        }
-      } catch (_) {}
+        return;
+      }
+      await playNext(userInitiated: false);
+    } finally {
+      _handlingComplete = false;
     }
-    if (_disposed || _playRequestId != reqId) return;
-    // Detect premature mid-song network EOF on streams (e.g. dropped socket at 1:15 of 3:40)
-    // and recover in place from the exact timestamp instead of skipping or restarting at 0:00.
-    if (_isCurrentTrackStream &&
-        _currentStreamVideo != null &&
-        _duration.inSeconds >= 20 &&
-        curPos.inSeconds >= 2 &&
-        (_duration - curPos).inSeconds > 8 &&
-        _streamRecoveryAttempts < 3) {
-      unawaited(
-        _handleNativeAudioError(
-          'Stream ended prematurely at ${formatDuration(curPos)}',
-          resumePosOverride: curPos,
-        ),
-      );
-      return;
-    }
-    await playNext(userInitiated: false);
   }
 
   void _bindAudioListeners() {
@@ -1479,6 +1795,12 @@ class MuseController extends ChangeNotifier {
     }
     player.setVolume(_effectiveVolume());
     _bindPrimaryPlayerStreams();
+    if (!_proxyBufferListenerBound) {
+      _proxyBufferListenerBound = true;
+      LocalStreamProxy.instance.bufferProgressNotifier.addListener(
+        _onProxyBufferProgress,
+      );
+    }
 
     // Monitor network changes (offline -> online AND Wi-Fi <-> cellular handoff)
     // so dropped mobile connections auto-resume in place instead of dying permanently.
@@ -1519,6 +1841,12 @@ class MuseController extends ChangeNotifier {
             (_waitingForNetworkResume ||
                 (_playbackError != null && _isCurrentTrackStream))) {
           unawaited(_resumeWaitingForNetwork());
+        } else if (cameBackOnline &&
+            !_disposed &&
+            _prebufferNextEnabled &&
+            isPlaying &&
+            !_isBuffering) {
+          _schedulePrefetchNextTrack();
         }
       }, onError: (_) {});
     } catch (_) {}
@@ -1569,9 +1897,18 @@ class MuseController extends ChangeNotifier {
             _interruptedByAudioFocus) {
           return;
         }
+        // Catch rare native missed-EOF when playback reaches the very end without
+        // emitting onPlayerComplete (advance cleanly instead of reconnecting at EOF).
+        final posNow = positionNotifier.value;
+        if (player.state == PlayerState.completed ||
+            (_duration.inSeconds >= 10 &&
+                (_duration - posNow).inMilliseconds <= 2000)) {
+          await _handlePlayerComplete();
+          return;
+        }
         await _handleNativeAudioError(
           'Stream stalled without advancing',
-          resumePosOverride: positionNotifier.value,
+          resumePosOverride: posNow,
         );
       }
     } else if (_isBuffering &&
@@ -1613,7 +1950,11 @@ class MuseController extends ChangeNotifier {
         resumePosOverride: resumeAt,
       );
     } else if (hasTrack) {
-      await retryCurrentStream();
+      await retryCurrentStream(
+        initialPosition: resumeAt > const Duration(seconds: 2)
+            ? resumeAt
+            : null,
+      );
     }
   }
 
@@ -1633,16 +1974,20 @@ class MuseController extends ChangeNotifier {
     // stalled loader aborts cleanly instead of racing recovery and restarting at 0:00.
     final reqId = takeOverActiveLoad ? ++_playRequestId : _playRequestId;
     final video = _currentStreamVideo;
+    final pendingSeek = _pendingStartSeek;
+    _pendingStartSeek = null;
     final resumePos =
+        pendingSeek ??
         resumePosOverride ??
         (positionNotifier.value > _lastObservedPlayPos
             ? positionNotifier.value
             : _lastObservedPlayPos);
     final seekPos = resumePos > const Duration(seconds: 2) ? resumePos : null;
+    Duration? appliedSeek = seekPos;
     bool retryNextTier = false;
 
     try {
-      if (_isCurrentTrackStream && video != null) {
+      if (_isCurrentTrackStream) {
         final offline = await _checkCurrentlyOffline();
         if (_disposed ||
             _playRequestId != reqId ||
@@ -1661,6 +2006,7 @@ class MuseController extends ChangeNotifier {
           _isBuffering = false;
           _bufferingStartedAt = null;
           _playerState = PlayerState.stopped;
+          _syncProxyActiveTrack(videoId: null);
           _syncWakeLock();
           unawaited(player.stop().catchError((_) {}));
           _playbackError =
@@ -1670,7 +2016,7 @@ class MuseController extends ChangeNotifier {
           return;
         }
 
-        if (_streamRecoveryAttempts < 3) {
+        if (video != null && _streamRecoveryAttempts < 3) {
           final attempt = ++_streamRecoveryAttempts;
           _isBuffering = true;
           _bufferingStartedAt = DateTime.now();
@@ -1690,11 +2036,12 @@ class MuseController extends ChangeNotifier {
 
             if (attempt == 1) {
               // Attempt 1: fast ranged-proxy reconnect at exact saved position (never restarts at 0:00).
+              final quality = _resolveEffectiveStreamQuality();
               YouTubeService.invalidateDirectStream(video.id.value);
               final direct = await YouTubeService.resolveDirectStream(
                 video,
-                quality: _streamQuality,
-              );
+                quality: quality,
+              ).timeout(const Duration(seconds: 15));
               if (_disposed ||
                   _playRequestId != reqId ||
                   _recoveryGen != myRecoveryGen) {
@@ -1703,16 +2050,32 @@ class MuseController extends ChangeNotifier {
               final source = await _sourceForDirectStream(
                 video,
                 direct,
-                quality: _streamQuality,
+                quality: quality,
               );
               if (_disposed ||
                   _playRequestId != reqId ||
                   _recoveryGen != myRecoveryGen) {
                 return;
               }
+              _activeStreamQuality = quality;
+              _activeStreamBitrateKbps = direct.bitrateKbps;
+              _adaptiveSteppedDown =
+                  _adaptiveQualityEnabled &&
+                  quality.index < _streamQuality.index;
+              _playingFromTempCache = false;
+              _syncProxyActiveTrack(videoId: video.id.value, quality: quality);
+              final pendingTarget = _pendingStartSeek;
+              _pendingStartSeek = null;
+              if (pendingTarget != null) {
+                appliedSeek = pendingTarget;
+              }
+              final targetSeek =
+                  (appliedSeek != null && appliedSeek > Duration.zero)
+                  ? appliedSeek
+                  : null;
               await _playSourceSafely(
                 source,
-                initialPosition: seekPos,
+                initialPosition: targetSeek,
                 reqId: reqId,
                 forStream: true,
               );
@@ -1722,7 +2085,7 @@ class MuseController extends ChangeNotifier {
               final direct = await YouTubeService.resolveDirectStream(
                 video,
                 quality: StreamQuality.dataSaver,
-              );
+              ).timeout(const Duration(seconds: 15));
               if (_disposed ||
                   _playRequestId != reqId ||
                   _recoveryGen != myRecoveryGen) {
@@ -1738,9 +2101,26 @@ class MuseController extends ChangeNotifier {
                   _recoveryGen != myRecoveryGen) {
                 return;
               }
+              _activeStreamQuality = StreamQuality.dataSaver;
+              _activeStreamBitrateKbps = direct.bitrateKbps;
+              _adaptiveSteppedDown = _streamQuality != StreamQuality.dataSaver;
+              _playingFromTempCache = false;
+              _syncProxyActiveTrack(
+                videoId: video.id.value,
+                quality: StreamQuality.dataSaver,
+              );
+              final pendingTarget = _pendingStartSeek;
+              _pendingStartSeek = null;
+              if (pendingTarget != null) {
+                appliedSeek = pendingTarget;
+              }
+              final targetSeek =
+                  (appliedSeek != null && appliedSeek > Duration.zero)
+                  ? appliedSeek
+                  : null;
               await _playSourceSafely(
                 source,
-                initialPosition: seekPos,
+                initialPosition: targetSeek,
                 reqId: reqId,
                 forStream: true,
               );
@@ -1751,16 +2131,31 @@ class MuseController extends ChangeNotifier {
               final tempPath = await YouTubeService.cacheStreamToTemp(
                 video,
                 quality: StreamQuality.dataSaver,
-              );
+              ).timeout(const Duration(seconds: 35));
               if (_disposed ||
                   _playRequestId != reqId ||
                   _recoveryGen != myRecoveryGen) {
                 return;
               }
               _nowPlayingPath = tempPath;
+              _activeStreamQuality = StreamQuality.dataSaver;
+              _activeStreamBitrateKbps = null;
+              _adaptiveSteppedDown = _streamQuality != StreamQuality.dataSaver;
+              _playingFromTempCache = true;
+              _warmTempVideoIds.add(video.id.value);
+              _syncProxyActiveTrack(isLocalOrCached: true);
+              final pendingTarget = _pendingStartSeek;
+              _pendingStartSeek = null;
+              if (pendingTarget != null) {
+                appliedSeek = pendingTarget;
+              }
+              final targetSeek =
+                  (appliedSeek != null && appliedSeek > Duration.zero)
+                  ? appliedSeek
+                  : null;
               await _playSourceSafely(
                 DeviceFileSource(tempPath),
-                initialPosition: seekPos,
+                initialPosition: targetSeek,
                 reqId: reqId,
                 forStream: true,
                 timeout: const Duration(seconds: 12),
@@ -1782,10 +2177,20 @@ class MuseController extends ChangeNotifier {
                 _recoveryGen != myRecoveryGen) {
               return;
             }
-            if (seekPos != null) {
-              positionNotifier.value = seekPos;
-              _lastObservedPlayPos = seekPos;
-              audioHandler?.syncPosition(seekPos, force: true);
+            final postRecoverySeek = _pendingStartSeek;
+            _pendingStartSeek = null;
+            final finalPos = postRecoverySeek ?? appliedSeek;
+            if (postRecoverySeek != null) {
+              try {
+                await player
+                    .seek(postRecoverySeek)
+                    .timeout(const Duration(seconds: 4));
+              } catch (_) {}
+            }
+            if (finalPos != null) {
+              positionNotifier.value = finalPos;
+              _lastObservedPlayPos = finalPos;
+              audioHandler?.syncPosition(finalPos, force: true);
             }
             _isBuffering = false;
             _bufferingStartedAt = null;
@@ -1845,8 +2250,9 @@ class MuseController extends ChangeNotifier {
 
       _playerState = PlayerState.stopped;
       _waitingForNetworkResume = _isCurrentTrackStream;
-      _networkResumePos = resumePos;
+      _networkResumePos = appliedSeek ?? resumePos;
       _recoveringStream = false;
+      _syncProxyActiveTrack(videoId: null);
       _syncWakeLock();
       unawaited(player.stop().catchError((_) {}));
       final label = _nowPlayingTitle ?? 'track';
@@ -1870,19 +2276,28 @@ class MuseController extends ChangeNotifier {
       if (!_disposed &&
           _playRequestId == reqId &&
           _recoveryGen == myRecoveryGen) {
-        await _handleNativeAudioError(err, resumePosOverride: resumePos);
+        await _handleNativeAudioError(
+          err,
+          resumePosOverride: appliedSeek ?? resumePos,
+        );
       }
     }
   }
 
-  /// Schedules next-track stream prefetch after a 5s head start so the active
-  /// song gets 100% of mobile bandwidth during initial buffering.
+  /// Schedules next-track stream prefetch after a 3s head start so the active
+  /// song stabilizes first while still warming the next track early for zero-gap transitions.
   void _schedulePrefetchNextTrack() {
     _prefetchDelayTimer?.cancel();
-    if (!enableAudio || _disposed) return;
+    if (!enableAudio || _disposed || !_prebufferNextEnabled) return;
     final reqId = _playRequestId;
-    _prefetchDelayTimer = Timer(const Duration(seconds: 5), () {
-      if (_disposed || _playRequestId != reqId) return;
+    _prefetchDelayTimer = Timer(const Duration(seconds: 3), () {
+      if (_disposed ||
+          _playRequestId != reqId ||
+          !_prebufferNextEnabled ||
+          _isBuffering ||
+          _recoveringStream) {
+        return;
+      }
       _prefetchNextTrack();
     });
   }
@@ -2052,6 +2467,7 @@ class MuseController extends ChangeNotifier {
         _shiftDjBoundaries(i, -1);
       }
     }
+    _plannedShuffleLocalNext = null;
     if (_localQueue.isEmpty) {
       _localQueueIndex = -1;
     } else {
@@ -2076,6 +2492,8 @@ class MuseController extends ChangeNotifier {
       }
       _playerState = PlayerState.stopped;
       _isBuffering = false;
+      _trackTransitioning = false;
+      _startSeekInFlight = false;
       _playbackError = null;
       _nowPlayingTitle = null;
       _nowPlayingPath = null;
@@ -2085,6 +2503,12 @@ class MuseController extends ChangeNotifier {
       _activeSignalKey = null;
       _lastPalettePath = null;
       _isCurrentTrackStream = false;
+      _playingFromTempCache = false;
+      _activeStreamQuality = null;
+      _activeStreamBitrateKbps = null;
+      _adaptiveSteppedDown = false;
+      _plannedShuffleLocalNext = null;
+      _plannedShuffleStreamNext = null;
       _needsResumeLoad = false;
       _djActive = false;
       _currentDjSet = null;
@@ -2093,6 +2517,7 @@ class MuseController extends ChangeNotifier {
       _loopEnd = null;
       positionNotifier.value = Duration.zero;
       _duration = Duration.zero;
+      _syncProxyActiveTrack(videoId: null);
       audioHandler?.clearPlayback();
     }
 
@@ -2238,16 +2663,25 @@ class MuseController extends ChangeNotifier {
     if (!isPlaying) {
       if (_playerState == PlayerState.stopped ||
           _playerState == PlayerState.completed) {
-        final resumeAt =
-            _waitingForNetworkResume &&
-                _networkResumePos > const Duration(seconds: 2)
-            ? _networkResumePos
-            : (positionNotifier.value > const Duration(seconds: 2)
-                  ? positionNotifier.value
-                  : null);
+        final Duration? resumeAt;
+        if (_waitingForNetworkResume &&
+            _networkResumePos > const Duration(seconds: 2)) {
+          resumeAt = _networkResumePos;
+        } else if (_playerState == PlayerState.completed) {
+          // Track already finished; pressing Play restarts cleanly from 0:00.
+          resumeAt = null;
+        } else {
+          final pos = positionNotifier.value;
+          final nearEnd =
+              _duration.inSeconds >= 10 && (_duration - pos).inSeconds <= 2;
+          resumeAt = (pos > const Duration(seconds: 2) && !nearEnd)
+              ? pos
+              : null;
+        }
         await retryCurrentStream(initialPosition: resumeAt);
       } else {
         await _activateAudioSession();
+        if (_disposed) return;
         final gen = ++_volumeRampGen;
         final targetVol = _effectiveVolume();
         if (targetVol > 0.02 && !_isMuted) {
@@ -2255,7 +2689,26 @@ class MuseController extends ChangeNotifier {
             await player.setVolume(0.0);
           } catch (_) {}
         }
-        await player.resume();
+        try {
+          await player.resume();
+        } catch (_) {
+          if (_disposed) return;
+          final pos = positionNotifier.value;
+          await retryCurrentStream(
+            initialPosition: pos > const Duration(seconds: 2) ? pos : null,
+          );
+          return;
+        }
+        if (_disposed) return;
+        _lastPosAdvanceAt = DateTime.now();
+        if (_isCurrentTrackStream &&
+            !_playingFromTempCache &&
+            _currentStreamVideo != null) {
+          _syncProxyActiveTrack(
+            videoId: _currentStreamVideo!.id.value,
+            quality: _activeStreamQuality ?? _resolveEffectiveStreamQuality(),
+          );
+        }
         if (targetVol > 0.02 && !_isMuted && _volumeRampGen == gen) {
           unawaited(_rampVolume(0.0, targetVol, gen));
         }
@@ -2276,10 +2729,12 @@ class MuseController extends ChangeNotifier {
     _waitingForNetworkResume = false;
     _prefetchDelayTimer?.cancel();
     await _cancelCrossfade(restoreVolume: false);
-    if (_isBuffering || _recoveringStream) {
+    if (_isBuffering || _recoveringStream || _trackTransitioning) {
       _playRequestId++;
       _recoveryGen++;
       _recoveringStream = false;
+      _trackTransitioning = false;
+      _startSeekInFlight = false;
       _volumeRampGen++;
       _isBuffering = false;
       _bufferingStartedAt = null;
@@ -2288,6 +2743,9 @@ class MuseController extends ChangeNotifier {
         await player.stop();
       } catch (_) {}
       _playerState = PlayerState.stopped;
+      if (_isCurrentTrackStream && !_playingFromTempCache) {
+        _syncProxyActiveTrack(videoId: null);
+      }
       _syncWakeLock();
       audioHandler?.syncState();
       notifyListeners();
@@ -2310,6 +2768,9 @@ class MuseController extends ChangeNotifier {
           await player.setVolume(_effectiveVolume());
         } catch (_) {}
       }
+      if (_isCurrentTrackStream && !_playingFromTempCache) {
+        LocalStreamProxy.instance.cancelBackgroundPrebuffer();
+      }
       _syncWakeLock();
       audioHandler?.syncState();
       _persistSession();
@@ -2319,7 +2780,11 @@ class MuseController extends ChangeNotifier {
 
   Future<void> togglePlayPause() async {
     if (!enableAudio || !hasTrack) return;
-    if (isPlaying || _isBuffering) {
+    if (isPlaying ||
+        _isBuffering ||
+        _recoveringStream ||
+        _trackTransitioning ||
+        _crossfadeActive) {
       await pausePlayback();
     } else {
       await playOrResume();
@@ -2427,18 +2892,24 @@ class MuseController extends ChangeNotifier {
           _recoveryGen != myRecoveryGen) {
         return;
       }
+      final cacheQuality = _streamQuality == StreamQuality.high
+          ? StreamQuality.balanced
+          : _streamQuality;
       final tempPath = await YouTubeService.cacheStreamToTemp(
         video,
-        quality: _streamQuality == StreamQuality.high
-            ? StreamQuality.balanced
-            : _streamQuality,
-      );
+        quality: cacheQuality,
+      ).timeout(const Duration(seconds: 35));
       if (_disposed ||
           _playRequestId != reqId ||
           _recoveryGen != myRecoveryGen) {
         return;
       }
       _nowPlayingPath = tempPath;
+      _activeStreamQuality = cacheQuality;
+      _activeStreamBitrateKbps = null;
+      _playingFromTempCache = true;
+      _warmTempVideoIds.add(video.id.value);
+      _syncProxyActiveTrack(isLocalOrCached: true);
       await _playSourceSafely(
         DeviceFileSource(tempPath),
         initialPosition: target,
@@ -2529,10 +3000,46 @@ class MuseController extends ChangeNotifier {
   Future<void> setStreamQuality(StreamQuality quality) async {
     if (_streamQuality == quality) return;
     _streamQuality = quality;
+    if (!enableAudio || !isPlaying) {
+      _activeStreamQuality = null;
+      _activeStreamBitrateKbps = null;
+      _adaptiveSteppedDown = false;
+    }
     notifyListeners();
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('pref_stream_quality', quality.name);
+    } catch (_) {}
+  }
+
+  Future<void> toggleAdaptiveQuality() async {
+    _adaptiveQualityEnabled = !_adaptiveQualityEnabled;
+    if (!enableAudio || !isPlaying) {
+      _activeStreamQuality = null;
+      _activeStreamBitrateKbps = null;
+      _adaptiveSteppedDown = false;
+    }
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_adaptive_quality', _adaptiveQualityEnabled);
+    } catch (_) {}
+  }
+
+  Future<void> togglePrebufferNext() async {
+    _prebufferNextEnabled = !_prebufferNextEnabled;
+    if (!_prebufferNextEnabled) {
+      _prefetchDelayTimer?.cancel();
+    } else if (enableAudio &&
+        isPlaying &&
+        !_isBuffering &&
+        !_recoveringStream) {
+      _schedulePrefetchNextTrack();
+    }
+    notifyListeners();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('pref_prebuffer_next', _prebufferNextEnabled);
     } catch (_) {}
   }
 
@@ -2613,8 +3120,14 @@ class MuseController extends ChangeNotifier {
   }
 
   Future<int> clearStreamCache() async {
+    _warmTempVideoIds.clear();
     if (!enableAudio) return 0;
     LocalStreamProxy.instance.clearCache();
+    if (_isCurrentTrackStream && !_playingFromTempCache) {
+      _bufferedFractionNotifier.value = 0.0;
+      _lastStreamBufferBand = 0;
+      notifyListeners();
+    }
     return YouTubeService.clearStreamCache();
   }
 
@@ -2701,7 +3214,16 @@ class MuseController extends ChangeNotifier {
 
   Future<void> toggleShuffle() async {
     _shuffle = !_shuffle;
+    _plannedShuffleLocalNext = null;
+    _plannedShuffleStreamNext = null;
     notifyListeners();
+    if (enableAudio &&
+        _prebufferNextEnabled &&
+        isPlaying &&
+        !_isBuffering &&
+        !_recoveringStream) {
+      _schedulePrefetchNextTrack();
+    }
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setBool('pref_shuffle', _shuffle);
@@ -2972,6 +3494,12 @@ class MuseController extends ChangeNotifier {
     _noisySub?.cancel();
     _stallTimer?.cancel();
     _sleepTimer?.cancel();
+    if (_proxyBufferListenerBound) {
+      _proxyBufferListenerBound = false;
+      LocalStreamProxy.instance.bufferProgressNotifier.removeListener(
+        _onProxyBufferProgress,
+      );
+    }
     if (enableAudio) {
       if (_audioSession != null) {
         unawaited(_audioSession!.setActive(false).catchError((_) => false));
@@ -2981,11 +3509,13 @@ class MuseController extends ChangeNotifier {
         _wakeLockDesired = false;
         unawaited(AudioFxService.setPlaybackWakeLock(false));
       }
+      LocalStreamProxy.instance.setActiveTrackKey(null, _streamQuality);
       LocalStreamProxy.instance.stop();
     }
     lanSync.stopServer();
     wifiJam.stop();
     positionNotifier.dispose();
+    _bufferedFractionNotifier.dispose();
     themeModeNotifier.dispose();
     _player?.dispose();
     _crossfadePlayer?.dispose();

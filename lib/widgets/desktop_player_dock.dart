@@ -96,14 +96,6 @@ class DesktopPlayerDock extends StatelessWidget {
                                 const SizedBox(height: 2),
                                 Row(
                                   children: [
-                                    if (!c.isStreamMode && !c.isBuffering) ...[
-                                      Icon(
-                                        Icons.check_circle_rounded,
-                                        size: 12,
-                                        color: p.tealOffline,
-                                      ),
-                                      const SizedBox(width: 4),
-                                    ],
                                     Expanded(
                                       child: MouseRegion(
                                         cursor:
@@ -125,9 +117,7 @@ class DesktopPlayerDock extends StatelessWidget {
                                             parsed.artist,
                                           ),
                                           child: Text(
-                                            c.isBuffering
-                                                ? 'Buffering...'
-                                                : artistLabel,
+                                            artistLabel,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                             style: Theme.of(context)
@@ -135,14 +125,26 @@ class DesktopPlayerDock extends StatelessWidget {
                                                 .bodySmall
                                                 ?.copyWith(
                                                   fontSize: 12,
-                                                  color: c.isBuffering
-                                                      ? p.cobaltStream
-                                                      : p.inkMuted,
+                                                  color: p.inkMuted,
                                                 ),
                                           ),
                                         ),
                                       ),
                                     ),
+                                    if (c.streamHealthLabel.isNotEmpty) ...[
+                                      const SizedBox(width: 6),
+                                      ConstrainedBox(
+                                        constraints: BoxConstraints(
+                                          maxWidth: width < 820
+                                              ? 74
+                                              : (isCompact ? 96 : 156),
+                                        ),
+                                        child: StudioSignalBadge(
+                                          controller: c,
+                                          compact: true,
+                                        ),
+                                      ),
+                                    ],
                                   ],
                                 ),
                               ],

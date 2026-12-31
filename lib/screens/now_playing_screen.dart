@@ -352,23 +352,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                               ? null
                               : () => triggerMuseDjWithFeedback(context, c),
                         ),
-                    ] else if (!c.isStreamMode)
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Icon(
-                            Icons.check_circle_rounded,
-                            size: 15,
-                            color: p.tealOffline,
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            'Offline',
-                            style: Theme.of(context).textTheme.labelSmall
-                                ?.copyWith(color: p.tealOffline),
-                          ),
-                        ],
-                      ),
+                    ],
                   ],
                 ),
               ),
@@ -445,7 +429,15 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                                 _buildHeroArtwork(c, artSide),
                                 const SizedBox(height: 22),
                                 _buildTrackHeaderRow(context, c, rawTitle),
-                                const SizedBox(height: 16),
+                                if (c.hasTrack &&
+                                    c.streamHealthLabel.isNotEmpty) ...[
+                                  const SizedBox(height: 8),
+                                  Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: StudioSignalBadge(controller: c),
+                                  ),
+                                ],
+                                const SizedBox(height: 14),
                                 _buildWaveformAndTransport(
                                   context,
                                   c,
@@ -766,12 +758,19 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
           ),
 
           Padding(
-            padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
+            padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
                 _buildTrackHeaderRow(context, c, rawTitle),
-                const SizedBox(height: 10),
+                if (c.hasTrack && c.streamHealthLabel.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: StudioSignalBadge(controller: c, compact: true),
+                  ),
+                ],
+                const SizedBox(height: 8),
                 _buildWaveformAndTransport(context, c, compact: true),
                 if (feedbackBanner != null && feedbackBanner.isNotEmpty) ...[
                   const SizedBox(height: 6),
@@ -1097,30 +1096,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                   onTap: () =>
                       openArtistMixIfAvailable(context, c, primaryArtist),
                   child: Text(
-                    c.waitingForNetwork
-                        ? 'Waiting for network...'
-                        : c.isRecoveringStream
-                        ? 'Reconnecting stream...'
-                        : c.isBuffering
-                        ? 'Buffering stream...'
-                        : [
-                            if (parsed.artist.isNotEmpty)
-                              parsed.artist
-                            else
-                              (c.nowPlayingArtist ?? 'Offline library'),
-                            if (meta?.album?.isNotEmpty == true) meta!.album!,
-                          ].join(' · '),
+                    [
+                      if (parsed.artist.isNotEmpty)
+                        parsed.artist
+                      else
+                        (c.nowPlayingArtist ?? 'Offline library'),
+                      if (meta?.album?.isNotEmpty == true) meta!.album!,
+                    ].join(' · '),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      fontSize: 13,
-                      color:
-                          (c.isBuffering ||
-                              c.isRecoveringStream ||
-                              c.waitingForNetwork)
-                          ? p.cobaltStream
-                          : p.inkMuted,
-                    ),
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(fontSize: 13, color: p.inkMuted),
                   ),
                 ),
               ),

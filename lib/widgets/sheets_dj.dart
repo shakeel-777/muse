@@ -213,7 +213,9 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                                 ),
                                 decoration: BoxDecoration(
                                   color: isActive
-                                      ? p.amberAccent.withValues(alpha: 0.22)
+                                      ? p.amberAccent.withValues(
+                                          alpha: p.isDark ? 0.22 : 0.13,
+                                        )
                                       : p.surface,
                                   borderRadius: BorderRadius.circular(999),
                                 ),

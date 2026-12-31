@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../services/youtube_service.dart';
@@ -153,7 +154,7 @@ class MiniPlayer extends StatelessWidget {
                                           ),
                                           decoration: BoxDecoration(
                                             color: p.amberAccent.withValues(
-                                              alpha: 0.22,
+                                              alpha: p.isDark ? 0.22 : 0.13,
                                             ),
                                             borderRadius: BorderRadius.circular(
                                               4,
@@ -292,23 +293,10 @@ class MiniPlayer extends StatelessWidget {
                         ),
                       ),
                       RepaintBoundary(
-                        child: SizedBox(
-                          height: 2,
-                          child: ValueListenableBuilder<Duration>(
-                            valueListenable: controller.positionNotifier,
-                            builder: (_, pos, _) {
-                              final progress = durMs > 0
-                                  ? (pos.inMilliseconds / durMs).clamp(0.0, 1.0)
-                                  : 0.0;
-                              return LinearProgressIndicator(
-                                value: controller.isBuffering ? null : progress,
-                                backgroundColor: p.ink.withValues(alpha: 0.08),
-                                valueColor: AlwaysStoppedAnimation<Color>(
-                                  p.amberAccent,
-                                ),
-                              );
-                            },
-                          ),
+                        child: _MiniBufferedProgressBar(
+                          controller: controller,
+                          durationMs: durMs,
+                          isBuffering: controller.isBuffering,
                         ),
                       ),
                     ],
@@ -326,4 +314,142 @@ class MiniPlayer extends StatelessWidget {
       },
     );
   }
+}
+
+/// Zero-rebuild 2-layer progress hairline (buffered track underneath played bar).
+class _MiniBufferedProgressBar extends StatefulWidget {
+  final MuseController controller;
+  final int durationMs;
+  final bool isBuffering;
+
+  const _MiniBufferedProgressBar({
+    required this.controller,
+    required this.durationMs,
+    required this.isBuffering,
+  });
+
+  @override
+  State<_MiniBufferedProgressBar> createState() =>
+      _MiniBufferedProgressBarState();
+}
+
+class _MiniBufferedProgressBarState extends State<_MiniBufferedProgressBar> {
+  late Listenable _repaintListenable;
+
+  @override
+  void initState() {
+    super.initState();
+    _repaintListenable = Listenable.merge([
+      widget.controller.positionNotifier,
+      widget.controller.bufferedFractionNotifier,
+    ]);
+  }
+
+  @override
+  void didUpdateWidget(_MiniBufferedProgressBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      _repaintListenable = Listenable.merge([
+        widget.controller.positionNotifier,
+        widget.controller.bufferedFractionNotifier,
+      ]);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.muse;
+    final painter = _MiniProgressPainter(
+      repaintListenable: _repaintListenable,
+      positionNotifier: widget.controller.positionNotifier,
+      bufferedFractionNotifier: widget.controller.bufferedFractionNotifier,
+      durationMs: widget.durationMs,
+      trackColor: p.ink.withValues(alpha: 0.08),
+      bufferedColor: p.amberAccent.withValues(alpha: p.isDark ? 0.34 : 0.28),
+      playedColor: p.amberAccent,
+      drawPlayed: !widget.isBuffering,
+    );
+
+    if (widget.isBuffering) {
+      return SizedBox(
+        height: 2.5,
+        width: double.infinity,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            CustomPaint(painter: painter),
+            LinearProgressIndicator(
+              value: null,
+              backgroundColor: Colors.transparent,
+              valueColor: AlwaysStoppedAnimation<Color>(p.amberAccent),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return SizedBox(
+      height: 2.5,
+      width: double.infinity,
+      child: CustomPaint(painter: painter),
+    );
+  }
+}
+
+class _MiniProgressPainter extends CustomPainter {
+  final ValueListenable<Duration> positionNotifier;
+  final ValueListenable<double> bufferedFractionNotifier;
+  final int durationMs;
+  final Color trackColor;
+  final Color bufferedColor;
+  final Color playedColor;
+  final bool drawPlayed;
+
+  _MiniProgressPainter({
+    required Listenable repaintListenable,
+    required this.positionNotifier,
+    required this.bufferedFractionNotifier,
+    required this.durationMs,
+    required this.trackColor,
+    required this.bufferedColor,
+    required this.playedColor,
+    required this.drawPlayed,
+  }) : super(repaint: repaintListenable);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+
+    canvas.drawRect(Offset.zero & size, Paint()..color = trackColor);
+
+    final rawBuf = bufferedFractionNotifier.value;
+    final buffered = rawBuf.isFinite ? rawBuf.clamp(0.0, 1.0) : 0.0;
+    if (buffered > 0) {
+      canvas.drawRect(
+        Rect.fromLTWH(0, 0, size.width * buffered, size.height),
+        Paint()..color = bufferedColor,
+      );
+    }
+
+    if (drawPlayed && durationMs > 0) {
+      final progress = (positionNotifier.value.inMilliseconds / durationMs)
+          .clamp(0.0, 1.0);
+      if (progress > 0) {
+        canvas.drawRect(
+          Rect.fromLTWH(0, 0, size.width * progress, size.height),
+          Paint()..color = playedColor,
+        );
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(_MiniProgressPainter old) =>
+      old.positionNotifier != positionNotifier ||
+      old.bufferedFractionNotifier != bufferedFractionNotifier ||
+      old.durationMs != durationMs ||
+      old.trackColor != trackColor ||
+      old.bufferedColor != bufferedColor ||
+      old.playedColor != playedColor ||
+      old.drawPlayed != drawPlayed;
 }

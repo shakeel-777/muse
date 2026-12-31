@@ -148,7 +148,9 @@ class AudioFxService {
         );
       }
 
-      final info = await _channel.invokeMapMethod<String, dynamic>('getEqInfo');
+      final info = await _channel
+          .invokeMapMethod<String, dynamic>('getEqInfo')
+          .timeout(const Duration(seconds: 4));
       if (info == null || info['supported'] != true) {
         return state;
       }
@@ -203,12 +205,16 @@ class AudioFxService {
     if (!Platform.isAndroid || !state.supported) return;
     try {
       if (state.enabled) {
-        await _channel.invokeMethod('applyPreset', {
-          'levels': state.bandLevels,
-          'bass': state.bassStrength,
-        });
+        await _channel
+            .invokeMethod('applyPreset', {
+              'levels': state.bandLevels,
+              'bass': state.bassStrength,
+            })
+            .timeout(const Duration(seconds: 4));
       }
-      await _channel.invokeMethod('setEqEnabled', {'enabled': state.enabled});
+      await _channel
+          .invokeMethod('setEqEnabled', {'enabled': state.enabled})
+          .timeout(const Duration(seconds: 4));
     } catch (_) {}
   }
 

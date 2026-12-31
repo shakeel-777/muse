@@ -322,17 +322,26 @@ YoutubeApiClient createVisionOsClient() {
 class CustomHttpClient extends http.BaseClient {
   final http.Client _inner = http.Client();
 
+  static bool _hasHeaderIgnoreCase(Map<String, String> headers, String name) {
+    final target = name.toLowerCase();
+    for (final key in headers.keys) {
+      if (key.toLowerCase() == target) return true;
+    }
+    return false;
+  }
+
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) {
     // Preserve client-specific Innertube User-Agents (visionOS/androidVr/tv/ios)
-    // and only apply a default browser UA when none was set.
-    request.headers.putIfAbsent(
-      'User-Agent',
-      () =>
+    // regardless of header casing and only apply a default browser UA when absent.
+    if (!_hasHeaderIgnoreCase(request.headers, 'user-agent')) {
+      request.headers['User-Agent'] =
           'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
-          '(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
-    );
-    request.headers.putIfAbsent('Accept-Language', () => 'en-US,en;q=0.9');
+          '(KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36';
+    }
+    if (!_hasHeaderIgnoreCase(request.headers, 'accept-language')) {
+      request.headers['Accept-Language'] = 'en-US,en;q=0.9';
+    }
     return _inner.send(request);
   }
 
@@ -539,6 +548,10 @@ class YouTubeService {
   static final Map<String, Future<DirectStreamInfo>> _inFlightUrlResolves = {};
   static final Map<String, int> _directInvalidationEpoch = {};
   static int _globalStreamCacheEpoch = 0;
+
+  /// Monotonic counter incremented whenever all IP-bound signed stream URLs are
+  /// invalidated (for example on Wi-Fi/cellular handoff or stream cache clear).
+  static int get globalStreamCacheEpoch => _globalStreamCacheEpoch;
   static final Map<String, ResolvedTrackInfo> _videoIdCache = {};
   static String? _videoCacheFilePath;
   static Future<void> _videoCacheSaveQueue = Future<void>.value();
@@ -891,8 +904,15 @@ class YouTubeService {
       String? ua;
       final headers = decoded['http_headers'];
       if (headers is Map) {
-        final rawUa = headers['User-Agent']?.toString().trim();
-        if (rawUa != null && rawUa.isNotEmpty) ua = rawUa;
+        for (final entry in headers.entries) {
+          if (entry.key.toString().toLowerCase() == 'user-agent') {
+            final rawUa = entry.value?.toString().trim();
+            if (rawUa != null && rawUa.isNotEmpty) {
+              ua = rawUa;
+              break;
+            }
+          }
+        }
       }
       return DirectStreamInfo(
         videoId: videoId,
@@ -990,54 +1010,212 @@ class YouTubeService {
         if (ua != null && ua.isNotEmpty) return ua;
       }
     }
+    for (final entry in client.headers.entries) {
+      if (entry.key.toLowerCase() == 'user-agent') {
+        final ua = entry.value?.toString().trim();
+        if (ua != null && ua.isNotEmpty) return ua;
+      }
+    }
     return null;
+  }
+
+  /// Races [primary] against staggered [fallbacks]: if [primary] fails early OR
+  /// stalls longer than [hedgeDelay], all [fallbacks] launch immediately in
+  /// parallel while still allowing [primary] to win if it resolves first.
+  static Future<T> raceWithHedge<T>({
+    required Future<T> Function() primary,
+    required List<Future<T> Function()> fallbacks,
+    Duration hedgeDelay = const Duration(milliseconds: 3500),
+  }) {
+    if (fallbacks.isEmpty) {
+      return Future<T>.sync(primary);
+    }
+
+    final completer = Completer<T>();
+    int pending = 1;
+    bool fallbacksLaunched = false;
+    Object? lastError;
+    StackTrace? lastStack;
+    Timer? hedgeTimer;
+
+    void onSuccess(T value) {
+      if (completer.isCompleted) return;
+      hedgeTimer?.cancel();
+      hedgeTimer = null;
+      completer.complete(value);
+    }
+
+    late final void Function() launchFallbacks;
+
+    void onFailure(Object error, StackTrace st) {
+      lastError = error;
+      lastStack = st;
+      pending--;
+      if (!fallbacksLaunched) {
+        launchFallbacks();
+        return;
+      }
+      if (pending <= 0 && !completer.isCompleted) {
+        hedgeTimer?.cancel();
+        hedgeTimer = null;
+        completer.completeError(lastError!, lastStack);
+      }
+    }
+
+    launchFallbacks = () {
+      if (fallbacksLaunched || completer.isCompleted) return;
+      fallbacksLaunched = true;
+      hedgeTimer?.cancel();
+      hedgeTimer = null;
+      pending += fallbacks.length;
+      for (final fb in fallbacks) {
+        Future<T>.sync(fb).then(onSuccess, onError: onFailure);
+      }
+    };
+
+    hedgeTimer = Timer(hedgeDelay, launchFallbacks);
+    Future<T>.sync(primary).then(onSuccess, onError: onFailure);
+
+    return completer.future;
+  }
+
+  /// Resolves direct stream URLs in parallel (bounded concurrency) for upcoming
+  /// queue tracks so transitions and crossfades skip cold manifest lookups.
+  static Future<Map<String, DirectStreamInfo>> prewarmDirectStreams(
+    List<Video> videos, {
+    StreamQuality quality = StreamQuality.balanced,
+    int maxConcurrent = 2,
+  }) async {
+    if (videos.isEmpty) return const {};
+    final unique = <Video>[];
+    final seen = <String>{};
+    for (final v in videos) {
+      if (seen.add(v.id.value)) {
+        unique.add(v);
+      }
+    }
+    if (unique.isEmpty) return const {};
+
+    final concurrency = maxConcurrent.clamp(1, 4);
+    final results = <String, DirectStreamInfo>{};
+    int nextIndex = 0;
+
+    Future<void> worker() async {
+      while (true) {
+        if (nextIndex >= unique.length) return;
+        final video = unique[nextIndex++];
+        try {
+          final info = await resolveDirectStream(video, quality: quality);
+          results[video.id.value] = info;
+        } catch (_) {}
+      }
+    }
+
+    await Future.wait(
+      List.generate(math.min(concurrency, unique.length), (_) => worker()),
+    );
+    return results;
+  }
+
+  static Future<
+    ({List<AudioOnlyStreamInfo> audioOnly, YoutubeApiClient client})
+  >
+  _fetchAudioManifestWithClient(
+    YoutubeExplode yt,
+    VideoId videoId,
+    YoutubeApiClient client,
+    Duration timeout,
+  ) async {
+    final manifest = await yt.videos.streamsClient
+        .getManifest(videoId, ytClients: [client])
+        .timeout(timeout);
+    final audioOnly = _filterDefaultAudioTracks(manifest.audioOnly.toList());
+    if (audioOnly.isEmpty) {
+      throw StateError('Empty audio manifest for ${videoId.value}');
+    }
+    return (audioOnly: audioOnly, client: client);
+  }
+
+  static Future<
+    ({List<AudioOnlyStreamInfo> audioOnly, YoutubeApiClient client})
+  >
+  _resolveAudioManifestFast(YoutubeExplode yt, VideoId videoId) async {
+    final primaryClient = createVisionOsClient();
+    try {
+      return await raceWithHedge(
+        primary: () => _fetchAudioManifestWithClient(
+          yt,
+          videoId,
+          primaryClient,
+          const Duration(seconds: 9),
+        ),
+        fallbacks: [
+          () => _fetchAudioManifestWithClient(
+            yt,
+            videoId,
+            YoutubeApiClient.androidVr,
+            const Duration(seconds: 6),
+          ),
+          () => _fetchAudioManifestWithClient(
+            yt,
+            videoId,
+            YoutubeApiClient.tv,
+            const Duration(seconds: 6),
+          ),
+        ],
+        hedgeDelay: const Duration(milliseconds: 3500),
+      );
+    } catch (firstErr) {
+      Object lastError = firstErr;
+      for (final backup in [
+        YoutubeApiClient.ios,
+        YoutubeApiClient.androidSdkless,
+      ]) {
+        try {
+          return await _fetchAudioManifestWithClient(
+            yt,
+            videoId,
+            backup,
+            const Duration(seconds: 6),
+          );
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      throw lastError;
+    }
   }
 
   static Future<DirectStreamInfo> _fetchDirectStream(
     Video video, {
     StreamQuality quality = StreamQuality.balanced,
   }) async {
-    final candidates = <(YoutubeApiClient, Duration)>[
-      (createVisionOsClient(), const Duration(seconds: 12)),
-      (YoutubeApiClient.androidVr, const Duration(seconds: 6)),
-      (YoutubeApiClient.tv, const Duration(seconds: 6)),
-      (YoutubeApiClient.ios, const Duration(seconds: 6)),
-    ];
-
     Object? lastError;
-    for (final (client, timeout) in candidates) {
-      try {
-        final manifest = await _client().videos.streamsClient
-            .getManifest(video.id, ytClients: [client])
-            .timeout(timeout);
-        final audioOnly = _filterDefaultAudioTracks(
-          manifest.audioOnly.toList(),
-        );
-        if (audioOnly.isEmpty) continue;
-        final audio = selectPreferredAudioStream<AudioOnlyStreamInfo>(
-          audioOnly,
-          containerOf: (s) => s.container.name,
-          bitrateKbpsOf: (s) => s.bitrate.kiloBitsPerSecond,
-          quality: quality,
-          preferWebm: Platform.isLinux,
-        );
-        final url = audio.url;
-        final expireSec = int.tryParse(url.queryParameters['expire'] ?? '');
-        final expiresAt = expireSec != null
-            ? DateTime.fromMillisecondsSinceEpoch(expireSec * 1000)
-            : DateTime.now().add(const Duration(hours: 2));
-        return DirectStreamInfo(
-          videoId: video.id.value,
-          url: url,
-          bitrateKbps: audio.bitrate.kiloBitsPerSecond.round(),
-          expiresAt: expiresAt,
-          totalBytes: audio.size.totalBytes,
-          mimeType: audio.codec.mimeType,
-          userAgent: _userAgentForClient(client),
-        );
-      } catch (e) {
-        lastError = e;
-      }
+    try {
+      final resolved = await _resolveAudioManifestFast(_client(), video.id);
+      final audio = selectPreferredAudioStream<AudioOnlyStreamInfo>(
+        resolved.audioOnly,
+        containerOf: (s) => s.container.name,
+        bitrateKbpsOf: (s) => s.bitrate.kiloBitsPerSecond,
+        quality: quality,
+        preferWebm: Platform.isLinux,
+      );
+      final url = audio.url;
+      final expireSec = int.tryParse(url.queryParameters['expire'] ?? '');
+      final expiresAt = expireSec != null
+          ? DateTime.fromMillisecondsSinceEpoch(expireSec * 1000)
+          : DateTime.now().add(const Duration(hours: 2));
+      return DirectStreamInfo(
+        videoId: video.id.value,
+        url: url,
+        bitrateKbps: audio.bitrate.kiloBitsPerSecond.round(),
+        expiresAt: expiresAt,
+        totalBytes: audio.size.totalBytes,
+        mimeType: audio.codec.mimeType,
+        userAgent: _userAgentForClient(resolved.client),
+      );
+    } catch (e) {
+      lastError = e;
     }
 
     // Desktop automatic yt-dlp fallback when all Innertube clients fail
@@ -1047,7 +1225,7 @@ class YouTubeService {
     }
 
     resetSharedClient();
-    throw lastError ?? Exception('No audio streams available for this track.');
+    throw lastError;
   }
 
   /// Computes real local storage footprint for Downloads, Stream Cache, and Art Cache.
@@ -1230,9 +1408,20 @@ class YouTubeService {
   }) async {
     try {
       final audioFiles = <File>[];
+      final now = DateTime.now();
       await for (final entity in cacheDir.list()) {
-        if (entity is File && entity.path.toLowerCase().endsWith('.m4a')) {
-          audioFiles.add(entity);
+        if (entity is File) {
+          final lower = entity.path.toLowerCase();
+          if (lower.endsWith('.m4a')) {
+            audioFiles.add(entity);
+          } else if (lower.endsWith('.part')) {
+            try {
+              final modified = (await entity.stat()).modified;
+              if (now.difference(modified) > const Duration(minutes: 10)) {
+                await entity.delete();
+              }
+            } catch (_) {}
+          }
         }
       }
       if (audioFiles.length <= _maxCachedStreamFiles) return;
@@ -1271,36 +1460,9 @@ class YouTubeService {
     final yt = _createClient();
     IOSink? sink;
     try {
-      final clients = <(YoutubeApiClient, Duration)>[
-        (createVisionOsClient(), const Duration(seconds: 14)),
-        (YoutubeApiClient.androidVr, const Duration(seconds: 8)),
-        (YoutubeApiClient.tv, const Duration(seconds: 8)),
-        (YoutubeApiClient.ios, const Duration(seconds: 8)),
-      ];
-      List<AudioOnlyStreamInfo> audioOnly = const [];
-      Object? lastErr;
-      for (final (client, timeout) in clients) {
-        try {
-          final manifest = await yt.videos.streamsClient
-              .getManifest(video.id, ytClients: [client])
-              .timeout(timeout);
-          final filtered = _filterDefaultAudioTracks(
-            manifest.audioOnly.toList(),
-          );
-          if (filtered.isNotEmpty) {
-            audioOnly = filtered;
-            break;
-          }
-        } catch (e) {
-          lastErr = e;
-        }
-      }
-      if (audioOnly.isEmpty) {
-        throw lastErr ??
-            Exception('No audio streams available for this track.');
-      }
+      final resolved = await _resolveAudioManifestFast(yt, video.id);
       final audio = selectPreferredAudioStream<AudioOnlyStreamInfo>(
-        audioOnly,
+        resolved.audioOnly,
         containerOf: (s) => s.container.name,
         bitrateKbpsOf: (s) => s.bitrate.kiloBitsPerSecond,
         quality: quality,
@@ -1327,12 +1489,16 @@ class YouTubeService {
       await sink.flush();
       await sink.close();
       sink = null;
-      if (!await partFile.exists() || await partFile.length() == 0) {
+      if (!await partFile.exists()) {
         throw Exception('Empty audio stream received.');
       }
-      if (total > 0 && downloaded < total) {
+      final writtenBytes = await partFile.length();
+      if (writtenBytes == 0) {
+        throw Exception('Empty audio stream received.');
+      }
+      if (total > 0 && (downloaded < total || writtenBytes < total)) {
         throw Exception(
-          'Incomplete audio download ($downloaded/$total bytes).',
+          'Incomplete audio download ($writtenBytes/$total bytes).',
         );
       }
       await safeReplaceFile(partFile, destPath);

@@ -13,11 +13,43 @@ extension MuseControllerPlayback on MuseController {
     if (_repeat) return _localQueueIndex;
     if (_shuffle) {
       if (_localQueue.length == 1) return 0;
-      return (_localQueueIndex + 1 + _rng.nextInt(_localQueue.length - 1)) %
+      if (_plannedShuffleLocalNext != null &&
+          _plannedShuffleLocalNext! >= 0 &&
+          _plannedShuffleLocalNext! < _localQueue.length &&
+          _plannedShuffleLocalNext != _localQueueIndex) {
+        return _plannedShuffleLocalNext;
+      }
+      _plannedShuffleLocalNext =
+          (_localQueueIndex + 1 + _rng.nextInt(_localQueue.length - 1)) %
           _localQueue.length;
+      return _plannedShuffleLocalNext;
     }
     final nextIdx = _localQueueIndex + 1;
     if (nextIdx >= _localQueue.length) return null;
+    return nextIdx;
+  }
+
+  int? _nextStreamIndex() {
+    if (_streamQueue.isEmpty) return null;
+    if (_streamQueueIndex < 0 || _streamQueueIndex >= _streamQueue.length) {
+      return 0;
+    }
+    if (_repeat) return _streamQueueIndex;
+    if (_shuffle) {
+      if (_streamQueue.length == 1) return 0;
+      if (_plannedShuffleStreamNext != null &&
+          _plannedShuffleStreamNext! >= 0 &&
+          _plannedShuffleStreamNext! < _streamQueue.length &&
+          _plannedShuffleStreamNext != _streamQueueIndex) {
+        return _plannedShuffleStreamNext;
+      }
+      _plannedShuffleStreamNext =
+          (_streamQueueIndex + 1 + _rng.nextInt(_streamQueue.length - 1)) %
+          _streamQueue.length;
+      return _plannedShuffleStreamNext;
+    }
+    final nextIdx = _streamQueueIndex + 1;
+    if (nextIdx >= _streamQueue.length) return null;
     return nextIdx;
   }
 
@@ -40,11 +72,21 @@ extension MuseControllerPlayback on MuseController {
       }
       final cachedVideo = YouTubeService.lookupCachedVideoForQuery(q);
       if (cachedVideo == null) return;
-      final quality = _streamQuality;
-      final direct = YouTubeService.cachedDirectStreamFor(
+      var quality = _resolveEffectiveStreamQuality();
+      var direct = YouTubeService.cachedDirectStreamFor(
         cachedVideo.id.value,
         quality: quality,
       );
+      if (direct == null && quality != _streamQuality) {
+        final prefDirect = YouTubeService.cachedDirectStreamFor(
+          cachedVideo.id.value,
+          quality: _streamQuality,
+        );
+        if (prefDirect != null) {
+          quality = _streamQuality;
+          direct = prefDirect;
+        }
+      }
       if (direct == null) return;
       // On mobile, only crossfade streams whose opening chunk is already warm in RAM
       // so weak cellular links never stall a dual-deck crossfade.
@@ -66,6 +108,8 @@ extension MuseControllerPlayback on MuseController {
         queueEntry: nextEntry,
         displayPath: nextEntry,
         streamVideo: cachedVideo,
+        nextStreamQuality: quality,
+        nextBitrateKbps: direct.bitrateKbps,
         targetLocalIndex: targetLocalIndex,
       );
       return;
@@ -85,23 +129,28 @@ extension MuseControllerPlayback on MuseController {
   Future<void> _doCrossfadeStreamVideo(
     Video nextVideo,
     int nextIdx,
-    DirectStreamInfo direct,
-  ) async {
+    DirectStreamInfo direct, {
+    StreamQuality? quality,
+  }) async {
+    final effQ = quality ?? _resolveEffectiveStreamQuality();
     if ((Platform.isAndroid || Platform.isIOS) &&
-        !LocalStreamProxy.instance.hasWarmHead(
-          nextVideo.id.value,
-          _streamQuality,
-        )) {
+        !LocalStreamProxy.instance.hasWarmHead(nextVideo.id.value, effQ)) {
       return;
     }
     final entry = formatVideoTitleEntry(nextVideo);
-    final source = await _sourceForDirectStream(nextVideo, direct);
+    final source = await _sourceForDirectStream(
+      nextVideo,
+      direct,
+      quality: effQ,
+    );
     await _executeCrossfade(
       source: source,
       isNextStream: true,
       queueEntry: entry,
       displayPath: entry,
       streamVideo: nextVideo,
+      nextStreamQuality: effQ,
+      nextBitrateKbps: direct.bitrateKbps,
       streamQueueIndex: nextIdx,
     );
   }
@@ -112,6 +161,8 @@ extension MuseControllerPlayback on MuseController {
     required String queueEntry,
     required String displayPath,
     Video? streamVideo,
+    StreamQuality? nextStreamQuality,
+    int? nextBitrateKbps,
     int? targetLocalIndex,
     int? streamQueueIndex,
   }) async {
@@ -180,6 +231,13 @@ extension MuseControllerPlayback on MuseController {
         return;
       }
 
+      // Verify Deck B is still actively playing before promoting it so an async
+      // native decode error on Deck B falls back cleanly instead of swapping to silence.
+      if (_crossfade.state == PlayerState.stopped ||
+          _crossfade.state == PlayerState.completed) {
+        throw StateError('Crossfade deck stopped before handoff');
+      }
+
       // True zero-glitch A/B deck swap: detach listeners from Deck A and bind
       // Deck B BEFORE stopping Deck A so AudioService never sees a Stopped blip!
       final handoffPos =
@@ -190,18 +248,33 @@ extension MuseControllerPlayback on MuseController {
         return;
       }
 
+      // Commit deck promotion and all metadata atomically BEFORE any await.
+      final newReqId = ++_playRequestId;
       final oldPrimary = _swapAudioDecks();
-      await player.setVolume(_effectiveVolume(forStream: isNextStream));
       _playerState = PlayerState.playing;
       _crossfadeTriggeredReqId = -1;
-      unawaited(oldPrimary.stop().catchError((_) {}));
-      if (!stillValid()) return;
-
+      _crossfadeActive = false;
+      _trackTransitioning = false;
+      _startSeekInFlight = false;
       _isCurrentTrackStream = isNextStream;
+      _playingFromTempCache =
+          isNextStream && isTempStreamCachePath(displayPath);
+      _activeStreamQuality = isNextStream
+          ? (nextStreamQuality ?? _resolveEffectiveStreamQuality())
+          : null;
+      _activeStreamBitrateKbps = isNextStream ? nextBitrateKbps : null;
+      _adaptiveSteppedDown =
+          isNextStream &&
+          _adaptiveQualityEnabled &&
+          _activeStreamQuality != null &&
+          _activeStreamQuality!.index < _streamQuality.index;
       _streamRecoveryAttempts = 0;
       _consecutiveStreamFailures = 0;
+      _trackStartedAt = DateTime.now();
       _lastPosAdvanceAt = DateTime.now();
       _lastObservedPlayPos = handoffPos;
+      _plannedShuffleLocalNext = null;
+      _plannedShuffleStreamNext = null;
       _loopStart = null;
       _loopEnd = null;
       if (streamQueueIndex != null) {
@@ -236,21 +309,39 @@ extension MuseControllerPlayback on MuseController {
       _needsResumeLoad = false;
       _currentStreamVideo = streamVideo;
       positionNotifier.value = handoffPos;
-      if (streamVideo?.duration != null &&
-          streamVideo!.duration! > Duration.zero) {
-        _duration = streamVideo.duration!;
-      } else {
-        final d = await player.getDuration();
-        _duration = (d != null && d > Duration.zero) ? d : Duration.zero;
-      }
+      _duration =
+          (streamVideo?.duration != null &&
+              streamVideo!.duration! > Duration.zero)
+          ? streamVideo.duration!
+          : (trackMetadataFor(displayPath)?.duration ?? Duration.zero);
       _playbackError = null;
-      if (_crossfadeGen == gen) {
-        _crossfadeActive = false;
-      }
+
+      _syncProxyActiveTrack(
+        videoId: (isNextStream && !_playingFromTempCache)
+            ? streamVideo?.id.value
+            : null,
+        quality: _activeStreamQuality,
+        isLocalOrCached: !isNextStream || _playingFromTempCache,
+      );
       _syncWakeLock(forceRefresh: true);
+      unawaited(oldPrimary.stop().catchError((_) {}));
+      unawaited(
+        player
+            .setVolume(_effectiveVolume(forStream: isNextStream))
+            .catchError((_) {}),
+      );
       _notify();
 
-      final imgPath = isNextStream ? null : coverArtPathFor(displayPath);
+      if (_duration == Duration.zero) {
+        final d = await player.getDuration();
+        if (_disposed || _playRequestId != newReqId) return;
+        if (d != null && d > Duration.zero) {
+          _duration = d;
+          _notify();
+        }
+      }
+
+      final artPath = cachedArtPathFor(displayPath);
       audioHandler?.updateItem(
         MediaItem(
           id: streamVideo?.id.value ?? displayPath,
@@ -258,8 +349,8 @@ extension MuseControllerPlayback on MuseController {
           title: parsed.title,
           artist: _nowPlayingArtist,
           duration: _duration > Duration.zero ? _duration : null,
-          artUri: imgPath != null && _existingArtFiles.contains(imgPath)
-              ? Uri.file(imgPath)
+          artUri: artPath != null && _existingArtFiles.contains(artPath)
+              ? Uri.file(artPath)
               : (streamVideo != null
                     ? Uri.tryParse(streamVideo.thumbnails.highResUrl)
                     : null),
@@ -379,6 +470,8 @@ extension MuseControllerPlayback on MuseController {
     final reqId = ++_playRequestId;
     _recoveryGen++;
     _recoveringStream = false;
+    _trackTransitioning = false;
+    _startSeekInFlight = false;
     _interruptedByAudioFocus = false;
     _crossfadeTriggeredReqId = -1;
     _pendingSeekTarget = null;
@@ -394,6 +487,13 @@ extension MuseControllerPlayback on MuseController {
     _bufferingStartedAt = null;
     _waitingForNetworkResume = false;
     _isCurrentTrackStream = false;
+    _playingFromTempCache = false;
+    _activeStreamQuality = null;
+    _activeStreamBitrateKbps = null;
+    _adaptiveSteppedDown = false;
+    _plannedShuffleLocalNext = null;
+    _plannedShuffleStreamNext = null;
+    _trackStartedAt = DateTime.now();
     _prefetchDelayTimer?.cancel();
     _currentStreamEntry = null;
     _jamVotes.remove(path);
@@ -411,6 +511,7 @@ extension MuseControllerPlayback on MuseController {
         : 'Offline library';
     positionNotifier.value = initialPosition ?? Duration.zero;
     _duration = trackMetadataFor(path)?.duration ?? Duration.zero;
+    _syncProxyActiveTrack(isLocalOrCached: true);
     _notify();
 
     unawaited(_addToRecentlyPlayed(path));
@@ -456,9 +557,18 @@ extension MuseControllerPlayback on MuseController {
       );
       if (_disposed || _playRequestId != reqId) return;
       _needsResumeLoad = false;
-      if (deferredSeek != null && deferredSeek > Duration.zero) {
-        positionNotifier.value = deferredSeek;
-        _lastObservedPlayPos = deferredSeek;
+      final lateSeek = _pendingStartSeek;
+      _pendingStartSeek = null;
+      final finalPos = lateSeek ?? deferredSeek;
+      if (lateSeek != null) {
+        try {
+          await player.seek(lateSeek).timeout(const Duration(seconds: 4));
+        } catch (_) {}
+      }
+      if (finalPos != null) {
+        positionNotifier.value = finalPos;
+        _lastObservedPlayPos = finalPos;
+        audioHandler?.syncPosition(finalPos, force: true);
       }
       if ((_playbackRate - 1.0).abs() > 0.01) {
         try {
@@ -492,6 +602,8 @@ extension MuseControllerPlayback on MuseController {
     final reqId = ++_playRequestId;
     _recoveryGen++;
     _recoveringStream = false;
+    _trackTransitioning = false;
+    _startSeekInFlight = false;
     _interruptedByAudioFocus = false;
     _crossfadeTriggeredReqId = -1;
     _pendingSeekTarget = null;
@@ -507,6 +619,15 @@ extension MuseControllerPlayback on MuseController {
     _bufferingStartedAt = DateTime.now();
     _waitingForNetworkResume = false;
     _isCurrentTrackStream = true;
+    _playingFromTempCache = false;
+    final initialQuality = _resolveEffectiveStreamQuality();
+    _activeStreamQuality = initialQuality;
+    _activeStreamBitrateKbps = null;
+    _adaptiveSteppedDown =
+        _adaptiveQualityEnabled && initialQuality.index < _streamQuality.index;
+    _plannedShuffleLocalNext = null;
+    _plannedShuffleStreamNext = null;
+    _trackStartedAt = DateTime.now();
     _prefetchDelayTimer?.cancel();
     _currentStreamEntry = 'TITLE:$query';
     _jamVotes.remove('TITLE:$query');
@@ -524,6 +645,7 @@ extension MuseControllerPlayback on MuseController {
     positionNotifier.value = initialPosition ?? Duration.zero;
     _lastObservedPlayPos = initialPosition ?? Duration.zero;
     _duration = trackMetadataFor('TITLE:$query')?.duration ?? Duration.zero;
+    _syncProxyActiveTrack(videoId: null);
     _syncWakeLock(forceRefresh: true);
     audioHandler?.syncState();
     _notify();
@@ -582,13 +704,26 @@ extension MuseControllerPlayback on MuseController {
         _notify();
         return;
       }
-      final quality = _streamQuality;
-      final localTempPath = await YouTubeService.existingCachedTempPath(
+      var quality = _resolveEffectiveStreamQuality();
+      var localTempPath = await YouTubeService.existingCachedTempPath(
         best,
         quality: quality,
       );
+      if (localTempPath == null && quality != _streamQuality) {
+        final preferredTemp = await YouTubeService.existingCachedTempPath(
+          best,
+          quality: _streamQuality,
+        );
+        if (preferredTemp != null) {
+          localTempPath = preferredTemp;
+          quality = _streamQuality;
+        }
+      }
       if (_disposed || _playRequestId != reqId) return;
 
+      _activeStreamQuality = quality;
+      _adaptiveSteppedDown =
+          _adaptiveQualityEnabled && quality.index < _streamQuality.index;
       _currentStreamVideo = best;
       _nowPlayingArtist = parsed.artist.isNotEmpty
           ? parsed.artist
@@ -624,25 +759,33 @@ extension MuseControllerPlayback on MuseController {
       _lastPosAdvanceAt = DateTime.now();
       if (_disposed || _playRequestId != reqId) return;
 
-      final deferredSeek = _pendingStartSeek;
-      _pendingStartSeek = null;
-      final startPos = (deferredSeek != null && deferredSeek > Duration.zero)
-          ? deferredSeek
-          : null;
+      Duration? appliedStartPos;
+      Duration? takePendingStartPos({Duration? fallback}) {
+        final deferred = _pendingStartSeek;
+        _pendingStartSeek = null;
+        return deferred ?? fallback;
+      }
 
       if (localTempPath != null) {
         _nowPlayingPath = localTempPath;
+        _playingFromTempCache = true;
+        _warmTempVideoIds.add(best.id.value);
+        _syncProxyActiveTrack(isLocalOrCached: true);
         _extractPalette(localTempPath);
         _notify();
+        appliedStartPos = takePendingStartPos();
         await _playSourceSafely(
           DeviceFileSource(localTempPath),
-          initialPosition: startPos,
+          initialPosition:
+              appliedStartPos != null && appliedStartPos > Duration.zero
+              ? appliedStartPos
+              : null,
           reqId: reqId,
           forStream: true,
         );
       } else {
-        // Fast progressive streaming via local loopback ranged proxy (256 KB live pass-through,
-        // RAM chunk cache, auto retry), with quality-aware temp-cache fallback.
+        // Fast progressive streaming via local loopback ranged proxy (64 KB opening slice,
+        // 3-chunk lookahead, 16 MB RAM ring, auto retry), with quality-aware temp-cache fallback.
         bool startedDirect = false;
         try {
           final direct = await YouTubeService.resolveDirectStream(
@@ -656,12 +799,19 @@ extension MuseControllerPlayback on MuseController {
             quality: quality,
           );
           if (_disposed || _playRequestId != reqId) return;
+          _activeStreamBitrateKbps = direct.bitrateKbps;
+          _playingFromTempCache = false;
+          _syncProxyActiveTrack(videoId: best.id.value, quality: quality);
           _nowPlayingPath = 'TITLE:$query';
           _extractPalette('TITLE:$query');
           _notify();
+          appliedStartPos = takePendingStartPos();
           await _playSourceSafely(
             source,
-            initialPosition: startPos,
+            initialPosition:
+                appliedStartPos != null && appliedStartPos > Duration.zero
+                ? appliedStartPos
+                : null,
             reqId: reqId,
             forStream: true,
             timeout: const Duration(seconds: 15),
@@ -684,14 +834,26 @@ extension MuseControllerPlayback on MuseController {
           final fallbackPath = await YouTubeService.cacheStreamToTemp(
             best,
             quality: fallbackQuality,
-          );
+          ).timeout(const Duration(seconds: 35));
           if (_disposed || _playRequestId != reqId) return;
+          _activeStreamQuality = fallbackQuality;
+          _activeStreamBitrateKbps = null;
+          _adaptiveSteppedDown =
+              _adaptiveQualityEnabled &&
+              fallbackQuality.index < _streamQuality.index;
+          _playingFromTempCache = true;
+          _warmTempVideoIds.add(best.id.value);
+          _syncProxyActiveTrack(isLocalOrCached: true);
           _nowPlayingPath = fallbackPath;
           _extractPalette(fallbackPath);
           _notify();
+          appliedStartPos = takePendingStartPos(fallback: appliedStartPos);
           await _playSourceSafely(
             DeviceFileSource(fallbackPath),
-            initialPosition: startPos,
+            initialPosition:
+                appliedStartPos != null && appliedStartPos > Duration.zero
+                ? appliedStartPos
+                : null,
             reqId: reqId,
             forStream: true,
             timeout: const Duration(seconds: 12),
@@ -700,9 +862,18 @@ extension MuseControllerPlayback on MuseController {
       }
       if (_disposed || _playRequestId != reqId) return;
       _needsResumeLoad = false;
-      if (startPos != null) {
-        positionNotifier.value = startPos;
-        _lastObservedPlayPos = startPos;
+      final lateSeek = _pendingStartSeek;
+      _pendingStartSeek = null;
+      if (lateSeek != null) {
+        try {
+          await player.seek(lateSeek).timeout(const Duration(seconds: 4));
+        } catch (_) {}
+        appliedStartPos = lateSeek;
+      }
+      if (appliedStartPos != null) {
+        positionNotifier.value = appliedStartPos;
+        _lastObservedPlayPos = appliedStartPos;
+        audioHandler?.syncPosition(appliedStartPos, force: true);
       }
       if ((_playbackRate - 1.0).abs() > 0.01) {
         try {
@@ -729,7 +900,9 @@ extension MuseControllerPlayback on MuseController {
           return;
         }
         _waitingForNetworkResume = true;
-        _networkResumePos = Duration.zero;
+        _networkResumePos =
+            _pendingStartSeek ?? initialPosition ?? positionNotifier.value;
+        _syncProxyActiveTrack(videoId: null);
         _playbackError = 'No connection for "$query". Will auto-resume online.';
         _syncWakeLock();
         audioHandler?.syncState();
@@ -747,6 +920,7 @@ extension MuseControllerPlayback on MuseController {
         await _jumpToOfflineTrackForDj();
         return;
       }
+      _syncProxyActiveTrack(videoId: null);
       _playbackError = 'Stream failed for "$query". Check connection or retry.';
       _syncWakeLock();
       audioHandler?.syncState();
@@ -754,10 +928,10 @@ extension MuseControllerPlayback on MuseController {
     }
   }
 
-  /// Quietly pre-resolves Video IDs and direct stream URLs for upcoming tracks
-  /// (1 track on mobile to preserve cellular bandwidth, 2 on desktop).
+  /// Quietly pre-resolves Video IDs, direct stream URLs, and opening head chunks
+  /// (chunk 0 & chunk 1) in [LocalStreamProxy] for zero-gap next-track starts.
   void _prefetchNextTrack() {
-    if (!enableAudio || _isOffline) return;
+    if (!enableAudio || _isOffline || !_prebufferNextEnabled) return;
     final isMobile = Platform.isAndroid || Platform.isIOS;
     if (_localQueue.isNotEmpty) {
       final indices = <int>[];
@@ -787,20 +961,35 @@ extension MuseControllerPlayback on MuseController {
               q,
               targetDuration: meta?.duration,
             );
-            if (best == null || _disposed) return;
-            final quality = _streamQuality;
+            if (best == null || _disposed || !_prebufferNextEnabled) return;
+            final quality = _resolveEffectiveStreamQuality();
+            final cachedTemp = await YouTubeService.existingCachedTempPath(
+              best,
+              quality: quality,
+            );
+            if (cachedTemp != null) {
+              _warmTempVideoIds.add(best.id.value);
+              if (!_disposed) _notify();
+              return;
+            }
             final direct = await YouTubeService.resolveDirectStream(
               best,
               quality: quality,
             );
-            if (warmHead && !_disposed) {
-              unawaited(
-                LocalStreamProxy.instance.warmTrack(
-                  video: best,
-                  direct: direct,
-                  quality: quality,
-                ),
+            if (warmHead && !_disposed && _prebufferNextEnabled) {
+              await LocalStreamProxy.instance.warmTrack(
+                video: best,
+                direct: direct,
+                quality: quality,
+                headChunks: 2,
               );
+              if (!_disposed &&
+                  LocalStreamProxy.instance.hasWarmHead(
+                    best.id.value,
+                    quality,
+                  )) {
+                _notify();
+              }
             }
             if (_artCacheDir != null && !_disposed) {
               final art = await cacheThumbnailForQuery(_artCacheDir!, q, best);
@@ -816,30 +1005,55 @@ extension MuseControllerPlayback on MuseController {
         });
       }
     } else if (_streamQueue.isNotEmpty) {
-      final maxAhead = isMobile ? 1 : 2;
-      for (int offset = 1; offset <= maxAhead; offset++) {
-        if (_streamQueue.length <= offset) break;
-        final nextIdx = (_streamQueueIndex + offset) % _streamQueue.length;
-        if (nextIdx == _streamQueueIndex) continue;
+      final indices = <int>[];
+      final next1 = _nextStreamIndex();
+      if (next1 != null && next1 >= 0 && next1 < _streamQueue.length) {
+        indices.add(next1);
+        if (!isMobile &&
+            !_shuffle &&
+            !_repeat &&
+            next1 + 1 < _streamQueue.length) {
+          indices.add(next1 + 1);
+        }
+      }
+      for (int i = 0; i < indices.length; i++) {
+        final nextIdx = indices[i];
+        if (nextIdx == _streamQueueIndex && !_repeat) continue;
         final nextVideo = _streamQueue[nextIdx];
         final key = 'vid:${nextVideo.id.value}';
         if (!_prefetchingKeys.add(key)) continue;
-        final warmHead = offset == 1;
+        final warmHead = i == 0;
         Future<void>(() async {
           try {
-            final quality = _streamQuality;
+            if (isVideoDownloaded(nextVideo)) return;
+            final quality = _resolveEffectiveStreamQuality();
+            final cachedTemp = await YouTubeService.existingCachedTempPath(
+              nextVideo,
+              quality: quality,
+            );
+            if (cachedTemp != null) {
+              _warmTempVideoIds.add(nextVideo.id.value);
+              if (!_disposed) _notify();
+              return;
+            }
             final direct = await YouTubeService.resolveDirectStream(
               nextVideo,
               quality: quality,
             );
-            if (warmHead && !_disposed) {
-              unawaited(
-                LocalStreamProxy.instance.warmTrack(
-                  video: nextVideo,
-                  direct: direct,
-                  quality: quality,
-                ),
+            if (warmHead && !_disposed && _prebufferNextEnabled) {
+              await LocalStreamProxy.instance.warmTrack(
+                video: nextVideo,
+                direct: direct,
+                quality: quality,
+                headChunks: 2,
               );
+              if (!_disposed &&
+                  LocalStreamProxy.instance.hasWarmHead(
+                    nextVideo.id.value,
+                    quality,
+                  )) {
+                _notify();
+              }
             }
           } catch (_) {
           } finally {
@@ -859,6 +1073,8 @@ extension MuseControllerPlayback on MuseController {
     final reqId = ++_playRequestId;
     _recoveryGen++;
     _recoveringStream = false;
+    _trackTransitioning = false;
+    _startSeekInFlight = false;
     _interruptedByAudioFocus = false;
     _crossfadeTriggeredReqId = -1;
     _pendingSeekTarget = null;
@@ -878,6 +1094,15 @@ extension MuseControllerPlayback on MuseController {
     _bufferingStartedAt = DateTime.now();
     _waitingForNetworkResume = false;
     _isCurrentTrackStream = true;
+    _playingFromTempCache = false;
+    final initialQuality = _resolveEffectiveStreamQuality();
+    _activeStreamQuality = initialQuality;
+    _activeStreamBitrateKbps = null;
+    _adaptiveSteppedDown =
+        _adaptiveQualityEnabled && initialQuality.index < _streamQuality.index;
+    _plannedShuffleLocalNext = null;
+    _plannedShuffleStreamNext = null;
+    _trackStartedAt = DateTime.now();
     _prefetchDelayTimer?.cancel();
     _needsResumeLoad = false;
     _localQueue = [];
@@ -908,6 +1133,10 @@ extension MuseControllerPlayback on MuseController {
     positionNotifier.value = initialPosition ?? Duration.zero;
     _lastObservedPlayPos = initialPosition ?? Duration.zero;
     _duration = video.duration ?? Duration.zero;
+    _syncProxyActiveTrack(
+      videoId: enableAudio ? null : video.id.value,
+      quality: initialQuality,
+    );
     _syncWakeLock(forceRefresh: true);
     audioHandler?.syncState();
     _notify();
@@ -955,26 +1184,48 @@ extension MuseControllerPlayback on MuseController {
       if (enableAudio) {
         _streamRecoveryAttempts = 0;
         _lastPosAdvanceAt = DateTime.now();
-        final quality = _streamQuality;
-        final existingTemp = await YouTubeService.existingCachedTempPath(
+        var quality = _resolveEffectiveStreamQuality();
+        var existingTemp = await YouTubeService.existingCachedTempPath(
           video,
           quality: quality,
         );
+        if (existingTemp == null && quality != _streamQuality) {
+          final preferredTemp = await YouTubeService.existingCachedTempPath(
+            video,
+            quality: _streamQuality,
+          );
+          if (preferredTemp != null) {
+            existingTemp = preferredTemp;
+            quality = _streamQuality;
+          }
+        }
         if (_disposed || _playRequestId != reqId) return;
 
-        final deferredSeek = _pendingStartSeek;
-        _pendingStartSeek = null;
-        final startPos = (deferredSeek != null && deferredSeek > Duration.zero)
-            ? deferredSeek
-            : null;
+        _activeStreamQuality = quality;
+        _adaptiveSteppedDown =
+            _adaptiveQualityEnabled && quality.index < _streamQuality.index;
+
+        Duration? appliedStartPos;
+        Duration? takePendingStartPos({Duration? fallback}) {
+          final deferred = _pendingStartSeek;
+          _pendingStartSeek = null;
+          return deferred ?? fallback;
+        }
 
         if (existingTemp != null) {
           _nowPlayingPath = existingTemp;
+          _playingFromTempCache = true;
+          _warmTempVideoIds.add(video.id.value);
+          _syncProxyActiveTrack(isLocalOrCached: true);
           _extractPalette(existingTemp);
           _notify();
+          appliedStartPos = takePendingStartPos();
           await _playSourceSafely(
             DeviceFileSource(existingTemp),
-            initialPosition: startPos,
+            initialPosition:
+                appliedStartPos != null && appliedStartPos > Duration.zero
+                ? appliedStartPos
+                : null,
             reqId: reqId,
             forStream: true,
           );
@@ -992,12 +1243,19 @@ extension MuseControllerPlayback on MuseController {
               quality: quality,
             );
             if (_disposed || _playRequestId != reqId) return;
+            _activeStreamBitrateKbps = direct.bitrateKbps;
+            _playingFromTempCache = false;
+            _syncProxyActiveTrack(videoId: video.id.value, quality: quality);
             _nowPlayingPath = streamEntry;
             _extractPalette(streamEntry);
             _notify();
+            appliedStartPos = takePendingStartPos();
             await _playSourceSafely(
               source,
-              initialPosition: startPos,
+              initialPosition:
+                  appliedStartPos != null && appliedStartPos > Duration.zero
+                  ? appliedStartPos
+                  : null,
               reqId: reqId,
               forStream: true,
               timeout: const Duration(seconds: 15),
@@ -1020,14 +1278,26 @@ extension MuseControllerPlayback on MuseController {
             final tempPath = await YouTubeService.cacheStreamToTemp(
               video,
               quality: fallbackQuality,
-            );
+            ).timeout(const Duration(seconds: 35));
             if (_disposed || _playRequestId != reqId) return;
+            _activeStreamQuality = fallbackQuality;
+            _activeStreamBitrateKbps = null;
+            _adaptiveSteppedDown =
+                _adaptiveQualityEnabled &&
+                fallbackQuality.index < _streamQuality.index;
+            _playingFromTempCache = true;
+            _warmTempVideoIds.add(video.id.value);
+            _syncProxyActiveTrack(isLocalOrCached: true);
             _nowPlayingPath = tempPath;
             _extractPalette(tempPath);
             _notify();
+            appliedStartPos = takePendingStartPos(fallback: appliedStartPos);
             await _playSourceSafely(
               DeviceFileSource(tempPath),
-              initialPosition: startPos,
+              initialPosition:
+                  appliedStartPos != null && appliedStartPos > Duration.zero
+                  ? appliedStartPos
+                  : null,
               reqId: reqId,
               forStream: true,
               timeout: const Duration(seconds: 12),
@@ -1036,9 +1306,18 @@ extension MuseControllerPlayback on MuseController {
         }
         if (_disposed || _playRequestId != reqId) return;
         _needsResumeLoad = false;
-        if (startPos != null) {
-          positionNotifier.value = startPos;
-          _lastObservedPlayPos = startPos;
+        final lateSeek = _pendingStartSeek;
+        _pendingStartSeek = null;
+        if (lateSeek != null) {
+          try {
+            await player.seek(lateSeek).timeout(const Duration(seconds: 4));
+          } catch (_) {}
+          appliedStartPos = lateSeek;
+        }
+        if (appliedStartPos != null) {
+          positionNotifier.value = appliedStartPos;
+          _lastObservedPlayPos = appliedStartPos;
+          audioHandler?.syncPosition(appliedStartPos, force: true);
         }
         if ((_playbackRate - 1.0).abs() > 0.01) {
           try {
@@ -1062,7 +1341,9 @@ extension MuseControllerPlayback on MuseController {
       if (_disposed || _playRequestId != reqId) return;
       if (offline) {
         _waitingForNetworkResume = true;
-        _networkResumePos = Duration.zero;
+        _networkResumePos =
+            _pendingStartSeek ?? initialPosition ?? positionNotifier.value;
+        _syncProxyActiveTrack(videoId: null);
         _playbackError = 'No connection for "$name". Will auto-resume online.';
         _syncWakeLock();
         audioHandler?.syncState();
@@ -1075,6 +1356,7 @@ extension MuseControllerPlayback on MuseController {
         unawaited(playNext(userInitiated: false));
         return;
       }
+      _syncProxyActiveTrack(videoId: null);
       _playbackError = 'Stream failed for "$name". Check connection or retry.';
       _syncWakeLock();
       audioHandler?.syncState();
@@ -1132,18 +1414,39 @@ extension MuseControllerPlayback on MuseController {
         _streamQueueIndex = 0;
       } else if (!_repeat) {
         if (_shuffle && _streamQueue.length > 1) {
+          final planned = _plannedShuffleStreamNext;
+          _plannedShuffleStreamNext = null;
           _streamQueueIndex =
-              (_streamQueueIndex + 1 + _rng.nextInt(_streamQueue.length - 1)) %
-              _streamQueue.length;
+              (planned != null &&
+                  planned >= 0 &&
+                  planned < _streamQueue.length &&
+                  planned != _streamQueueIndex)
+              ? planned
+              : (_streamQueueIndex +
+                        1 +
+                        _rng.nextInt(_streamQueue.length - 1)) %
+                    _streamQueue.length;
         } else if (_streamQueueIndex + 1 >= _streamQueue.length &&
             _autoplayEnabled &&
             enableAudio &&
             !_autoplayFetching &&
             _nowPlayingTitle != null) {
-          final appended = await _appendAutoplayStreamTracks(
-            _nowPlayingTitle!,
-            reqId,
-          );
+          _trackTransitioning = true;
+          _syncWakeLock();
+          audioHandler?.syncState();
+          bool appended = false;
+          try {
+            appended = await _appendAutoplayStreamTracks(
+              _nowPlayingTitle!,
+              reqId,
+            );
+          } finally {
+            if (_playRequestId == reqId) {
+              _trackTransitioning = false;
+              _syncWakeLock();
+              audioHandler?.syncState();
+            }
+          }
           if (_disposed || _playRequestId != reqId || _streamQueue.isEmpty) {
             return;
           }
@@ -1194,18 +1497,34 @@ extension MuseControllerPlayback on MuseController {
       }
     } else if (!_repeat) {
       if (_shuffle && _localQueue.length > 1) {
+        final planned = _plannedShuffleLocalNext;
+        _plannedShuffleLocalNext = null;
         _localQueueIndex =
-            (_localQueueIndex + 1 + _rng.nextInt(_localQueue.length - 1)) %
-            _localQueue.length;
+            (planned != null &&
+                planned >= 0 &&
+                planned < _localQueue.length &&
+                planned != _localQueueIndex)
+            ? planned
+            : (_localQueueIndex + 1 + _rng.nextInt(_localQueue.length - 1)) %
+                  _localQueue.length;
       } else if (_localQueueIndex + 1 >= _localQueue.length &&
           _autoplayEnabled &&
           enableAudio &&
           !_autoplayFetching &&
           _nowPlayingTitle != null) {
-        final appended = await _appendAutoplayLocalTracks(
-          _nowPlayingTitle!,
-          reqId,
-        );
+        _trackTransitioning = true;
+        _syncWakeLock();
+        audioHandler?.syncState();
+        bool appended = false;
+        try {
+          appended = await _appendAutoplayLocalTracks(_nowPlayingTitle!, reqId);
+        } finally {
+          if (_playRequestId == reqId) {
+            _trackTransitioning = false;
+            _syncWakeLock();
+            audioHandler?.syncState();
+          }
+        }
         if (_disposed || _playRequestId != reqId || _localQueue.isEmpty) {
           return;
         }
@@ -1301,7 +1620,7 @@ extension MuseControllerPlayback on MuseController {
     if (_localQueue.isEmpty) return;
     if (_localQueueIndex < 0 || _localQueueIndex >= _localQueue.length) {
       _localQueueIndex = 0;
-    } else if (!_repeat) {
+    } else if (_djActive || !_repeat) {
       _localQueueIndex =
           (_localQueueIndex - 1 + _localQueue.length) % _localQueue.length;
     }
@@ -1333,6 +1652,7 @@ extension MuseControllerPlayback on MuseController {
       _localQueue.insert(insertAt, path);
       _shiftDjBoundaries(insertAt, 1);
     }
+    _onNextTrackChanged();
     _notify();
   }
 
@@ -1341,6 +1661,7 @@ extension MuseControllerPlayback on MuseController {
       _promoteStreamQueueToLocalQueue();
     }
     _localQueue.add(path);
+    _onNextTrackChanged();
     _notify();
   }
 
@@ -1349,6 +1670,7 @@ extension MuseControllerPlayback on MuseController {
       final insertAt = (_localQueueIndex + 1).clamp(0, _localQueue.length);
       _localQueue.insert(insertAt, formatVideoTitleEntry(video));
       _shiftDjBoundaries(insertAt, 1);
+      _onNextTrackChanged();
       _notify();
       return;
     }
@@ -1359,6 +1681,7 @@ extension MuseControllerPlayback on MuseController {
       final insertAt = (_streamQueueIndex + 1).clamp(0, _streamQueue.length);
       _streamQueue.insert(insertAt, video);
     }
+    _onNextTrackChanged();
     _notify();
   }
 
@@ -1389,6 +1712,7 @@ extension MuseControllerPlayback on MuseController {
         _localQueueIndex = -1;
       }
     }
+    _onNextTrackChanged();
     _persistSession();
     _notify();
   }
@@ -1445,6 +1769,7 @@ extension MuseControllerPlayback on MuseController {
       final item = _localQueue.removeAt(from);
       _localQueue.insert(to, item);
     }
+    _onNextTrackChanged();
     _notify();
   }
 
@@ -1453,6 +1778,7 @@ extension MuseControllerPlayback on MuseController {
       final idx = (_streamQueueIndex + 1) + upcomingIndex;
       if (idx >= 0 && idx < _streamQueue.length) {
         _streamQueue.removeAt(idx);
+        _onNextTrackChanged();
         _notify();
       }
     } else {
@@ -1460,6 +1786,7 @@ extension MuseControllerPlayback on MuseController {
       if (idx >= 0 && idx < _localQueue.length) {
         _localQueue.removeAt(idx);
         _shiftDjBoundaries(idx, -1);
+        _onNextTrackChanged();
         _notify();
       }
     }
