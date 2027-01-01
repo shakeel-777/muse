@@ -1,0 +1,5 @@
+v1.0.3 release:
+- Muse DJ 3.0 with locked-vibe endless refills, Deep Focus mode, and 1-tap playlist or track seeding
+- Live 0ms energy steering (Auto, Chill, Balanced, High), 1-tap Save Mix, and multi-seed artist discovery
+- Inline curator notes explaining why each track was picked plus collapsible on-device Taste Memory panel
+- Expanded 6-tile mobile Home Quick-Access Grid and 75 automated unit, resilience, and layout tests
