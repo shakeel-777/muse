@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart';
 
+import '../services/discovery_service.dart';
 import '../services/dj_ai_host.dart';
 import '../services/dj_service.dart';
 import '../services/youtube_service.dart';
@@ -1356,6 +1357,27 @@ Future<void> showTrackOptionsSheet(
                         );
                       },
                     ),
+                  ListTile(
+                    leading: Icon(
+                      Icons.auto_awesome_rounded,
+                      color: p.amberAccent,
+                    ),
+                    title: const Text('Start Muse DJ from track'),
+                    onTap: () {
+                      Navigator.pop(sheetCtx);
+                      controller.startDjFromTrack(entry).then((djSet) {
+                        if (context.mounted) {
+                          showMuseSnackBar(
+                            context,
+                            djSet != null
+                                ? '${controller.djPersona.displayName} started "${djSet.title}"'
+                                : 'Add more songs or connect online to start track DJ.',
+                            isError: djSet == null,
+                          );
+                        }
+                      });
+                    },
+                  ),
                   ListTile(
                     leading: Icon(Icons.radio_rounded, color: p.ink),
                     title: const Text('Start similar radio'),

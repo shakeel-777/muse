@@ -180,20 +180,30 @@ extension MuseControllerDj on MuseController {
         userPrompt: activeSet.userPrompt,
         includesDiscoveries: activeSet.includesDiscoveries,
         discoveryLevel: _djDiscoveryLevel,
+        seedPlaylistName: activeSet.seedPlaylistName,
+        seedTrackTitle: activeSet.seedTrackEntry != null
+            ? splitTrackArtistTitle(activeSet.seedTrackEntry!).title
+            : null,
       );
       _currentDjSet = DjSet(
         id: activeSet.id,
         vibe: activeSet.vibe,
         persona: persona,
         title: activeSet.title,
-        subtitle: activeSet.includesDiscoveries
-            ? '${activeSet.tracks.length} tracks · ${persona.displayName} mix with fresh picks'
-            : '${activeSet.tracks.length} tracks · ${persona.displayName} from your library',
+        subtitle: activeSet.seedPlaylistName != null
+            ? '${activeSet.tracks.length} tracks · Seeded from ${activeSet.seedPlaylistName}'
+            : (activeSet.includesDiscoveries
+                  ? '${activeSet.tracks.length} tracks · ${persona.displayName} mix with fresh picks'
+                  : '${activeSet.tracks.length} tracks · ${persona.displayName} from your library'),
         commentary: newComment,
         tracks: activeSet.tracks,
         includesDiscoveries: activeSet.includesDiscoveries,
         spotlightArtist: activeSet.spotlightArtist,
         userPrompt: activeSet.userPrompt,
+        seedPlaylistName: activeSet.seedPlaylistName,
+        seedTrackEntry: activeSet.seedTrackEntry,
+        energyOverride: activeSet.energyOverride,
+        trackReasons: activeSet.trackReasons,
         createdAt: activeSet.createdAt,
       );
     }
@@ -283,46 +293,74 @@ extension MuseControllerDj on MuseController {
     _debouncePref('taste_memory', _persistTasteProfile);
 
     final parsed = splitTrackArtistTitle(key);
-    final targetArtist = parsed.artist
-        .split(RegExp(r',|&|\bfeat\.?\b|\bft\.?\b', caseSensitive: false))
-        .first
-        .trim()
-        .toLowerCase();
+    final targetArtistName = DiscoveryService.primaryArtistName(parsed.artist);
+    final targetArtistKey = primaryArtistKey(key);
     final targetGenre = (meta?.genre ?? '').toLowerCase();
+    // Collect playlists containing this track for co-occurrence steering
+    final sharedPlaylistEntries = <String>[];
+    final sharedPlaylistNorms = <String>{};
+    if (normKey.isNotEmpty) {
+      for (final plName in _playlists) {
+        final plTracks = _playlistTracks[plName] ?? const <String>[];
+        if (plTracks.any((t) => MuseController._normalizeKey(t) == normKey)) {
+          for (final t in plTracks) {
+            final tn = MuseController._normalizeKey(t);
+            if (tn.isNotEmpty && tn != normKey && sharedPlaylistNorms.add(tn)) {
+              sharedPlaylistEntries.add(t);
+            }
+          }
+        }
+      }
+    }
 
     if (positive) {
-      // Precompute O(N) affinity boost scores before sorting (avoids O(N log N) regex work).
+      // Precompute O(N) affinity boost scores within the active set segment
+      // so set boundaries stay accurate.
       final upcomingStart = (_localQueueIndex + 1).clamp(0, _localQueue.length);
-      if (upcomingStart < _localQueue.length) {
-        final upcoming = _localQueue.sublist(upcomingStart);
+      final segmentEnd = _activeSetEndIndex();
+      bool queueChanged = false;
+      if (upcomingStart < segmentEnd) {
+        final upcoming = _localQueue.sublist(upcomingStart, segmentEnd);
         final scores = <String, int>{};
         for (final e in upcoming) {
           int s = 0;
-          final ep = splitTrackArtistTitle(e);
-          if (targetArtist.isNotEmpty &&
-              ep.artist.toLowerCase().contains(targetArtist)) {
+          if (targetArtistKey.isNotEmpty &&
+              primaryArtistKey(e) == targetArtistKey) {
             s += 3;
           }
           final eg = (trackMetadataFor(e)?.genre ?? '').toLowerCase();
           if (targetGenre.isNotEmpty && eg == targetGenre) {
             s += 2;
           }
+          if (sharedPlaylistNorms.contains(MuseController._normalizeKey(e))) {
+            s += 2;
+          }
           scores[e] = s;
         }
         upcoming.sort((a, b) => (scores[b] ?? 0).compareTo(scores[a] ?? 0));
-        _localQueue.replaceRange(upcomingStart, _localQueue.length, upcoming);
+        _localQueue.replaceRange(upcomingStart, segmentEnd, upcoming);
+        queueChanged = true;
       }
 
-      // Inject up to 2 matching tracks from the user's collection right up next
-      // so "More like this" audibly shapes the next songs immediately.
+      // Inject or promote up to 2 matching tracks from the user's collection (including
+      // playlist co-occurring mates or already-prefilled later sets) right up next so
+      // "More like this" audibly shapes the next songs immediately while keeping
+      // set boundaries exact.
       if (_localQueue.isNotEmpty &&
-          (targetArtist.isNotEmpty || targetGenre.isNotEmpty)) {
-        final upcomingNorms = _localQueue
-            .skip(_localQueueIndex.clamp(0, _localQueue.length))
+          (targetArtistKey.isNotEmpty ||
+              targetGenre.isNotEmpty ||
+              sharedPlaylistEntries.isNotEmpty)) {
+        final immediateEnd = min(_localQueue.length, _localQueueIndex + 3);
+        final immediateNorms = _localQueue
+            .sublist(
+              _localQueueIndex.clamp(0, _localQueue.length),
+              immediateEnd,
+            )
             .map(MuseController._normalizeKey)
             .toSet();
         final pool = <String>[
-          if (targetArtist.isNotEmpty) ...tracksForArtist(targetArtist),
+          if (targetArtistName.isNotEmpty) ...tracksForArtist(targetArtistName),
+          ...sharedPlaylistEntries,
           ..._librarySongs.map((f) => f.path),
           ..._likedSongs,
         ];
@@ -331,21 +369,30 @@ extension MuseControllerDj on MuseController {
           final cn = MuseController._normalizeKey(cand);
           if (cn.isEmpty ||
               cn == normKey ||
-              upcomingNorms.contains(cn) ||
+              immediateNorms.contains(cn) ||
               _tasteProfile.isDisliked(cand)) {
             continue;
           }
-          final cp = splitTrackArtistTitle(cand);
           final sameArtist =
-              targetArtist.isNotEmpty &&
-              cp.artist.toLowerCase().contains(targetArtist);
+              targetArtistKey.isNotEmpty &&
+              primaryArtistKey(cand) == targetArtistKey;
           final sameGenre =
               targetGenre.isNotEmpty &&
               (trackMetadataFor(cand)?.genre ?? '').toLowerCase() ==
                   targetGenre;
-          if (sameArtist || sameGenre) {
-            upcomingNorms.add(cn);
+          final samePlaylist = sharedPlaylistNorms.contains(cn);
+          if (sameArtist || sameGenre || samePlaylist) {
+            // If this track is already queued further back in a later set, relocate
+            // it cleanly without duplicating it or corrupting set boundaries.
+            for (int j = _localQueue.length - 1; j >= immediateEnd; j--) {
+              if (MuseController._normalizeKey(_localQueue[j]) == cn) {
+                _localQueue.removeAt(j);
+                _shiftDjBoundaries(j, -1);
+              }
+            }
+            immediateNorms.add(cn);
             inserts.add(cand);
+            _recordDjTrackReasons({cn: 'Boosted from your feedback'});
             if (inserts.length >= 2) break;
           }
         }
@@ -353,8 +400,11 @@ extension MuseControllerDj on MuseController {
           final insertAt = (_localQueueIndex + 1).clamp(0, _localQueue.length);
           _localQueue.insertAll(insertAt, inserts);
           _shiftDjBoundaries(insertAt, inserts.length);
-          _onNextTrackChanged();
+          queueChanged = true;
         }
+      }
+      if (queueChanged) {
+        _onNextTrackChanged();
       }
 
       final msg =
@@ -365,14 +415,20 @@ extension MuseControllerDj on MuseController {
       // When online in DJ mode, quietly pull 2 extra similar discoveries in the background
       // without adding a single millisecond of tap lag.
       if (enableAudio && _djActive && !_isOffline) {
-        final seed = targetArtist.isNotEmpty ? parsed.artist : parsed.title;
+        final seed = targetArtistName.isNotEmpty ? parsed.artist : parsed.title;
         if (seed.length >= 2) {
           final djReq = _djRequestId;
           unawaited(
             DiscoveryService.discoverSimilarTracks(seed, limit: 4)
                 .timeout(const Duration(seconds: 5))
                 .then((found) {
-                  if (_disposed || !_djActive || _djRequestId != djReq) return;
+                  if (_disposed ||
+                      !_djActive ||
+                      _djRequestId != djReq ||
+                      _djFeedbackByTrack[normKey] == false ||
+                      _tasteProfile.isDisliked(key)) {
+                    return;
+                  }
                   final upcomingNorms = _localQueue
                       .skip(_localQueueIndex.clamp(0, _localQueue.length))
                       .map(MuseController._normalizeKey)
@@ -386,6 +442,9 @@ extension MuseControllerDj on MuseController {
                         !_tasteProfile.isDisliked(track)) {
                       upcomingNorms.add(n);
                       added.add(track);
+                      _recordDjTrackReasons({
+                        n: 'Similar to ${DiscoveryService.primaryArtistName(seed)}',
+                      });
                       if (added.length >= 2) break;
                     }
                   }
@@ -406,14 +465,39 @@ extension MuseControllerDj on MuseController {
       }
       return msg;
     } else {
-      // Remove any duplicate upcoming occurrence of the disliked track immediately.
+      // Remove any duplicate upcoming occurrence of the disliked track immediately,
+      // and demote immediate upcoming tracks by the same artist inside the active set segment.
+      bool queueMutated = false;
       if (_localQueueIndex + 1 < _localQueue.length && normKey.isNotEmpty) {
         for (int i = _localQueue.length - 1; i > _localQueueIndex; i--) {
           if (MuseController._normalizeKey(_localQueue[i]) == normKey) {
             _localQueue.removeAt(i);
             _shiftDjBoundaries(i, -1);
+            queueMutated = true;
           }
         }
+        final segmentEnd = _activeSetEndIndex();
+        if (targetArtistKey.isNotEmpty && _localQueueIndex + 2 < segmentEnd) {
+          final start = _localQueueIndex + 1;
+          final windowEnd = min(segmentEnd, start + 4);
+          final demoted = <String>[];
+          for (int i = windowEnd - 1; i >= start; i--) {
+            if (primaryArtistKey(_localQueue[i]) == targetArtistKey) {
+              demoted.add(_localQueue.removeAt(i));
+            }
+          }
+          if (demoted.isNotEmpty) {
+            final insertAt = (segmentEnd - demoted.length).clamp(
+              start,
+              _localQueue.length,
+            );
+            _localQueue.insertAll(insertAt, demoted.reversed);
+            queueMutated = true;
+          }
+        }
+      }
+      if (queueMutated) {
+        _onNextTrackChanged();
       }
       final msg =
           '${_djPersona.displayName} noted: tuning away from "${parsed.title}".';
@@ -427,6 +511,35 @@ extension MuseControllerDj on MuseController {
     }
   }
 
+  /// Exclusive upper index bound of the currently active DJ set segment in `_localQueue`.
+  int _activeSetEndIndex() {
+    if (!_djActive || _djSetBoundaries.isEmpty) return _localQueue.length;
+    for (final b in _djSetBoundaries) {
+      if (b.queueStartIndex > _localQueueIndex) {
+        return b.queueStartIndex.clamp(0, _localQueue.length);
+      }
+    }
+    return _localQueue.length;
+  }
+
+  void _recordDjTrackReasons(Map<String, String> reasons) {
+    if (reasons.isEmpty) return;
+    _djTrackReasons.addAll(reasons);
+    while (_djTrackReasons.length > 120) {
+      _djTrackReasons.remove(_djTrackReasons.keys.first);
+    }
+  }
+
+  List<String> _recentTailArtists() {
+    if (_localQueue.isEmpty) return const [];
+    final out = <String>[];
+    for (int i = _localQueue.length - 1; i >= 0 && out.length < 2; i--) {
+      final a = primaryArtistKey(_localQueue[i]);
+      if (a.isNotEmpty) out.add(a);
+    }
+    return out.reversed.toList();
+  }
+
   /// Launches a curated Muse DJ session (offline-capable + live discovery when online).
   Future<DjSet?> startMuseDj({
     DjVibe vibe = DjVibe.autoMix,
@@ -435,6 +548,45 @@ extension MuseControllerDj on MuseController {
     return _loadDjSet(
       vibe: vibe,
       resetHistory: true,
+      lockVibe: vibe != DjVibe.autoMix,
+      clearEnergyOverride: true,
+      radioFetcher: radioFetcher,
+    );
+  }
+
+  /// Launches an endless Muse DJ session seeded directly from a user playlist,
+  /// blending its tracks with co-occurring taste and multi-seed discoveries.
+  Future<DjSet?> startDjFromPlaylist(
+    String playlistName, {
+    RadioFetcher? radioFetcher,
+  }) async {
+    if (!_playlists.contains(playlistName) ||
+        (_playlistTracks[playlistName]?.isEmpty ?? true)) {
+      return null;
+    }
+    return _loadDjSet(
+      vibe: DjVibe.autoMix,
+      resetHistory: true,
+      seedPlaylistName: playlistName,
+      lockVibe: true,
+      clearEnergyOverride: true,
+      radioFetcher: radioFetcher,
+    );
+  }
+
+  /// Launches an endless Muse DJ session anchored around a single track.
+  Future<DjSet?> startDjFromTrack(
+    String entry, {
+    RadioFetcher? radioFetcher,
+  }) async {
+    final trimmed = entry.trim();
+    if (trimmed.isEmpty) return null;
+    return _loadDjSet(
+      vibe: DjVibe.autoMix,
+      resetHistory: true,
+      seedTrackEntry: trimmed,
+      lockVibe: true,
+      clearEnergyOverride: true,
       radioFetcher: radioFetcher,
     );
   }
@@ -447,6 +599,8 @@ extension MuseControllerDj on MuseController {
       vibe: DjVibe.autoMix,
       resetHistory: false,
       userPrompt: trimmed,
+      lockVibe: true,
+      clearEnergyOverride: true,
       radioFetcher: radioFetcher,
     );
   }
@@ -456,24 +610,162 @@ extension MuseControllerDj on MuseController {
     DjVibe? vibe,
     RadioFetcher? radioFetcher,
   }) async {
+    final chosen = vibe ?? DjVibe.autoMix;
     return _loadDjSet(
-      vibe: vibe ?? DjVibe.autoMix,
+      vibe: chosen,
       resetHistory: false,
+      lockVibe: chosen != DjVibe.autoMix,
+      clearEnergyOverride: true,
       radioFetcher: radioFetcher,
     );
+  }
+
+  /// Toggles whether endless auto-refills stay locked to the current vibe/prompt/seed
+  /// or automatically rotate across fresh vibes on each set.
+  void toggleDjLockVibe() {
+    if (!_djActive) return;
+    _djLockVibe = !_djLockVibe;
+    if (_djLockVibe) {
+      final cur = _currentDjSet;
+      _djLockedVibe = cur?.vibe ?? _djLockedVibe;
+      _djActivePrompt = cur?.userPrompt;
+      _djSeedPlaylist =
+          (cur?.seedPlaylistName != null &&
+              _playlists.contains(cur!.seedPlaylistName))
+          ? cur.seedPlaylistName
+          : null;
+      _djSeedTrack = cur?.seedTrackEntry;
+      _showDjFeedbackBanner(
+        '${_djPersona.displayName} locked to ${cur?.title ?? 'this vibe'}.',
+      );
+    } else {
+      _djLockedVibe = null;
+      _djActivePrompt = null;
+      _djSeedPlaylist = null;
+      _djSeedTrack = null;
+      _showDjFeedbackBanner(
+        '${_djPersona.displayName} will auto-rotate vibes on future sets.',
+      );
+    }
+    _notify();
+  }
+
+  /// Steers live energy curve (Auto / Chill / Balanced / High) with 0ms lag:
+  /// immediately prioritizes matching tracks within each upcoming DJ set segment
+  /// (preserving set boundaries cleanly) and shapes future refills.
+  void setDjEnergyOverride(TrackEnergy? target) {
+    if (_djEnergyOverride == target) return;
+    _djEnergyOverride = target;
+    if (_djActive &&
+        target != null &&
+        _localQueueIndex + 1 < _localQueue.length) {
+      final upcomingStart = _localQueueIndex + 1;
+      final splitPoints = <int>[
+        upcomingStart,
+        for (final b in _djSetBoundaries)
+          if (b.queueStartIndex > upcomingStart &&
+              b.queueStartIndex < _localQueue.length)
+            b.queueStartIndex,
+        _localQueue.length,
+      ];
+      bool changed = false;
+      for (int s = 0; s + 1 < splitPoints.length; s++) {
+        final segStart = splitPoints[s];
+        final segEnd = splitPoints[s + 1];
+        if (segEnd - segStart <= 1) continue;
+        final seg = _localQueue.sublist(segStart, segEnd);
+        final matching = <String>[];
+        final rest = <String>[];
+        for (final e in seg) {
+          final energy = DiscoveryService.classifyEnergy(
+            e,
+            genre: trackMetadataFor(e)?.genre,
+          );
+          if (energy == target) {
+            matching.add(e);
+          } else {
+            rest.add(e);
+          }
+        }
+        if (matching.isNotEmpty) {
+          _localQueue.replaceRange(segStart, segEnd, [...matching, ...rest]);
+          changed = true;
+        }
+      }
+      if (changed) {
+        _onNextTrackChanged();
+      }
+    }
+    _showDjFeedbackBanner(
+      target == null
+          ? '${_djPersona.displayName} returned to automatic energy balance.'
+          : '${_djPersona.displayName} steered upcoming tracks toward ${DiscoveryService.energyLabel(target)}.',
+    );
+    _notify();
+  }
+
+  /// Saves the live Muse DJ session (active + upcoming tracks) into a new playlist.
+  /// Returns the saved playlist name, or `null` if no tracks are active.
+  Future<String?> saveDjSetAsPlaylist({String? customName}) async {
+    final activeSet = _currentDjSet;
+    final rawEntries = <String>[];
+    if (_localQueue.isNotEmpty && _localQueueIndex >= 0) {
+      rawEntries.addAll(_localQueue.sublist(_localQueueIndex));
+    } else if (activeSet != null) {
+      rawEntries.addAll(activeSet.tracks);
+    }
+    final deduped = <String>[];
+    final seen = <String>{};
+    for (final e in rawEntries) {
+      final k = MuseController._normalizeKey(e);
+      if (k.isNotEmpty && seen.add(k)) {
+        deduped.add(e);
+        if (deduped.length >= 40) break;
+      }
+    }
+    if (deduped.isEmpty) return null;
+
+    final base = (customName != null && customName.trim().isNotEmpty)
+        ? customName.trim()
+        : 'Muse DJ · ${activeSet?.title ?? 'Live Mix'}';
+    String chosen = base;
+    int suffix = 2;
+    while (_playlists.contains(chosen)) {
+      chosen = '$base ($suffix)';
+      suffix++;
+    }
+    final created = await createPlaylist(chosen);
+    if (!created) return null;
+    _playlistTracks[chosen] = deduped;
+    _invalidateCollectionCaches();
+    _showDjFeedbackBanner('Saved ${deduped.length} tracks to "$chosen".');
+    _notify();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList('playlist_$chosen', deduped);
+    } catch (_) {}
+    return chosen;
+  }
+
+  /// Clears all disliked track and artist penalties from Taste Memory so
+  /// previously skipped tracks can re-enter DJ sets.
+  Future<int> clearDjDislikedTracks() async {
+    final cleared = _tasteProfile.clearDisliked();
+    _djFeedbackByTrack.removeWhere((_, positive) => !positive);
+    if (cleared > 0) {
+      _showDjFeedbackBanner(
+        'Reset $cleared skipped or disliked items from Taste Memory.',
+      );
+      _notify();
+      await _persistTasteProfile();
+    }
+    return cleared;
   }
 
   /// Exits Muse DJ mode while keeping the current track playing.
   void stopMuseDj() {
     if (!_djActive && _currentDjSet == null && !_djLoading) return;
-    _djRequestId++;
-    _djActive = false;
-    _djLoading = false;
-    _djRefilling = false;
-    _currentDjSet = null;
-    _djSetBoundaries.clear();
-    _djFeedbackBanner = null;
-    _djFeedbackBannerTimer?.cancel();
+    _clearDjSessionState();
     _notify();
   }
 
@@ -500,7 +792,10 @@ extension MuseControllerDj on MuseController {
     if (_djSetBoundaries.isEmpty || delta == 0) return;
     for (int i = 0; i < _djSetBoundaries.length; i++) {
       final b = _djSetBoundaries[i];
-      if (b.queueStartIndex >= atIndex && b.queueStartIndex > 0) {
+      final shouldShift = delta > 0
+          ? (b.queueStartIndex >= atIndex && b.queueStartIndex > 0)
+          : (b.queueStartIndex > atIndex);
+      if (shouldShift) {
         final next = (b.queueStartIndex + delta).clamp(0, _localQueue.length);
         _djSetBoundaries[i] = (
           queueStartIndex: next,
@@ -509,6 +804,22 @@ extension MuseControllerDj on MuseController {
         );
       }
     }
+    // Remove emptied/duplicate boundary entries (keep the later set that now owns that index).
+    final compacted = <({int queueStartIndex, int setNumber, DjSet set})>[];
+    for (final b in _djSetBoundaries) {
+      if (b.queueStartIndex >= _localQueue.length && _localQueue.isNotEmpty) {
+        continue;
+      }
+      if (compacted.isNotEmpty &&
+          compacted.last.queueStartIndex == b.queueStartIndex) {
+        compacted[compacted.length - 1] = b;
+      } else {
+        compacted.add(b);
+      }
+    }
+    _djSetBoundaries
+      ..clear()
+      ..addAll(compacted);
   }
 
   /// Keeps endless Muse DJ memory-bounded during long overnight sessions by
@@ -650,14 +961,37 @@ extension MuseControllerDj on MuseController {
           _isOffline || _currentDjSet?.vibe == DjVibe.offlineRoadMix;
       final allowOnline =
           !stayOfflineOnly && (enableAudio || radioFetcher != null);
+      final activeSeedPl =
+          (!stayOfflineOnly &&
+              _djSeedPlaylist != null &&
+              _playlists.contains(_djSeedPlaylist))
+          ? _djSeedPlaylist
+          : null;
+      final activeSeedTrack = (!stayOfflineOnly && activeSeedPl == null)
+          ? _djSeedTrack
+          : null;
+      final refillVibe = stayOfflineOnly
+          ? DjVibe.offlineRoadMix
+          : (_djLockVibe && _djLockedVibe != null
+                ? _djLockedVibe!
+                : DjVibe.autoMix);
+      final refillPrompt =
+          (!stayOfflineOnly &&
+              _djLockVibe &&
+              activeSeedPl == null &&
+              activeSeedTrack == null)
+          ? _djActivePrompt
+          : null;
+      final tailArtists = _recentTailArtists();
 
       DjSet? nextSet = await DjService.buildSet(
-        requestedVibe: stayOfflineOnly ? DjVibe.offlineRoadMix : DjVibe.autoMix,
+        requestedVibe: refillVibe,
         offlineTracks: _librarySongs.map((f) => f.path).toList(),
         likedTracks: _likedSongs.toList(),
         playlistTracks: _playlists
             .expand((p) => _playlistTracks[p] ?? const <String>[])
             .toList(),
+        playlistGroups: _playlistTracks,
         recentlyPlayed: _recentlyPlayed,
         playCounts: _playCounts,
         topArtists: topArtists,
@@ -665,9 +999,14 @@ extension MuseControllerDj on MuseController {
         tasteProfile: _tasteProfile,
         persona: _djPersona,
         discoveryLevel: _djDiscoveryLevel,
+        userPrompt: refillPrompt,
+        seedPlaylistName: activeSeedPl,
+        seedTrackEntry: activeSeedTrack,
+        energyOverride: _djEnergyOverride,
         aiConfig: _djAiConfig,
         recentVibes: List<DjVibe>.from(_recentDjVibes),
         recentTrackKeys: Set<String>.from(_recentDjTrackKeys),
+        recentArtists: tailArtists,
         allowOnline: allowOnline,
         setNumber: nextSetNum,
         random: _rng,
@@ -681,14 +1020,13 @@ extension MuseControllerDj on MuseController {
       if (nextSet == null || nextSet.tracks.isEmpty) {
         final activeKey = MuseController._normalizeKey(_nowPlayingPath ?? '');
         nextSet = await DjService.buildSet(
-          requestedVibe: stayOfflineOnly
-              ? DjVibe.offlineRoadMix
-              : DjVibe.autoMix,
+          requestedVibe: refillVibe,
           offlineTracks: _librarySongs.map((f) => f.path).toList(),
           likedTracks: _likedSongs.toList(),
           playlistTracks: _playlists
               .expand((p) => _playlistTracks[p] ?? const <String>[])
               .toList(),
+          playlistGroups: _playlistTracks,
           recentlyPlayed: _recentlyPlayed,
           playCounts: _playCounts,
           topArtists: topArtists,
@@ -696,9 +1034,14 @@ extension MuseControllerDj on MuseController {
           tasteProfile: _tasteProfile,
           persona: _djPersona,
           discoveryLevel: _djDiscoveryLevel,
+          userPrompt: refillPrompt,
+          seedPlaylistName: activeSeedPl,
+          seedTrackEntry: activeSeedTrack,
+          energyOverride: _djEnergyOverride,
           aiConfig: _djAiConfig,
           recentVibes: List<DjVibe>.from(_recentDjVibes),
           recentTrackKeys: activeKey.isNotEmpty ? {activeKey} : const {},
+          recentArtists: tailArtists,
           allowOnline: allowOnline,
           setNumber: nextSetNum,
           random: _rng,
@@ -737,6 +1080,7 @@ extension MuseControllerDj on MuseController {
 
       final startIdx = _localQueue.length;
       _localQueue.addAll(toAppend);
+      _recordDjTrackReasons(nextSet.trackReasons);
       _djQueuedSetNumber = nextSetNum;
       _djSetBoundaries.add((
         queueStartIndex: startIdx,
@@ -758,6 +1102,7 @@ extension MuseControllerDj on MuseController {
           ..clear()
           ..addAll(keep);
       }
+      _onNextTrackChanged();
       _notify();
       return true;
     } catch (_) {
@@ -769,22 +1114,27 @@ extension MuseControllerDj on MuseController {
     required DjVibe vibe,
     required bool resetHistory,
     String? userPrompt,
+    String? seedPlaylistName,
+    String? seedTrackEntry,
+    bool? lockVibe,
+    bool clearEnergyOverride = false,
     RadioFetcher? radioFetcher,
   }) async {
     final reqId = ++_djRequestId;
-    if (resetHistory) {
-      _recentDjVibes.clear();
-      _recentDjTrackKeys.clear();
-      _djSetNumber = 0;
-      _djQueuedSetNumber = 0;
-    }
-    _djSetBoundaries.clear();
-    _djRefilling = false;
+    final candidateEnergy = clearEnergyOverride ? null : _djEnergyOverride;
+    final candidateRecentVibes = resetHistory
+        ? const <DjVibe>[]
+        : List<DjVibe>.from(_recentDjVibes);
+    final candidateRecentKeys = resetHistory
+        ? const <String>{}
+        : Set<String>.from(_recentDjTrackKeys);
+    final nextSetNum = resetHistory ? 1 : (_djSetNumber + 1);
+
+    _djPendingSeedPlaylist = seedPlaylistName;
     _djLoading = true;
     _notify();
 
     try {
-      final setNum = _djSetNumber + 1;
       final djSet = await DjService.buildSet(
         requestedVibe: vibe,
         offlineTracks: _librarySongs.map((f) => f.path).toList(),
@@ -792,6 +1142,7 @@ extension MuseControllerDj on MuseController {
         playlistTracks: _playlists
             .expand((p) => _playlistTracks[p] ?? const <String>[])
             .toList(),
+        playlistGroups: _playlistTracks,
         recentlyPlayed: _recentlyPlayed,
         playCounts: _playCounts,
         topArtists: topArtists,
@@ -800,11 +1151,14 @@ extension MuseControllerDj on MuseController {
         persona: _djPersona,
         discoveryLevel: _djDiscoveryLevel,
         userPrompt: userPrompt,
+        seedPlaylistName: seedPlaylistName,
+        seedTrackEntry: seedTrackEntry,
+        energyOverride: candidateEnergy,
         aiConfig: _djAiConfig,
-        recentVibes: List<DjVibe>.from(_recentDjVibes),
-        recentTrackKeys: Set<String>.from(_recentDjTrackKeys),
+        recentVibes: candidateRecentVibes,
+        recentTrackKeys: candidateRecentKeys,
         allowOnline: !_isOffline && (enableAudio || radioFetcher != null),
-        setNumber: setNum,
+        setNumber: nextSetNum,
         random: _rng,
         radioFetcher: radioFetcher,
       );
@@ -813,16 +1167,45 @@ extension MuseControllerDj on MuseController {
 
       if (djSet == null || djSet.tracks.isEmpty) {
         _djLoading = false;
+        _djPendingSeedPlaylist = null;
         _notify();
         return null;
       }
 
-      _djSetNumber = setNum;
-      _djQueuedSetNumber = setNum;
+      // Atomic commit: only mutate active session state once buildSet succeeded.
+      if (resetHistory) {
+        _recentDjVibes.clear();
+        _recentDjTrackKeys.clear();
+      }
+      _djEnergyOverride = candidateEnergy;
+      _djRefilling = false;
+      _djPendingSeedPlaylist = null;
+
+      // Persist session intent so endless refills stay faithful to user mood/seed
+      final trimmedPrompt = userPrompt?.trim();
+      final hasPrompt = trimmedPrompt != null && trimmedPrompt.isNotEmpty;
+      final resolvedSeedPl = djSet.seedPlaylistName ?? seedPlaylistName;
+      final resolvedSeedTrack = djSet.seedTrackEntry ?? seedTrackEntry;
+      final shouldLock =
+          lockVibe ??
+          (hasPrompt ||
+              resolvedSeedPl != null ||
+              resolvedSeedTrack != null ||
+              vibe != DjVibe.autoMix);
+      _djLockVibe = shouldLock;
+      _djLockedVibe = shouldLock ? djSet.vibe : null;
+      _djActivePrompt = hasPrompt ? trimmedPrompt : null;
+      _djSeedPlaylist = resolvedSeedPl;
+      _djSeedTrack = resolvedSeedTrack;
+
+      _djSetNumber = nextSetNum;
+      _djQueuedSetNumber = nextSetNum;
       _currentDjSet = djSet;
+      _djTrackReasons.clear();
+      _recordDjTrackReasons(djSet.trackReasons);
       _djSetBoundaries
         ..clear()
-        ..add((queueStartIndex: 0, setNumber: setNum, set: djSet));
+        ..add((queueStartIndex: 0, setNumber: nextSetNum, set: djSet));
       _djActive = true;
       _djLoading = false;
       _recentDjVibes.add(djSet.vibe);
@@ -852,6 +1235,7 @@ extension MuseControllerDj on MuseController {
     } catch (_) {
       if (!_disposed && _djRequestId == reqId) {
         _djLoading = false;
+        _djPendingSeedPlaylist = null;
         _notify();
       }
       return null;

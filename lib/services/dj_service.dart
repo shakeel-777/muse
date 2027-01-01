@@ -72,6 +72,7 @@ enum DjVibe {
   heavyRotation,
   freshDiscoveries,
   deepCuts,
+  deepFocus,
   chillFocus,
   highEnergy,
   artistSpotlight,
@@ -89,6 +90,8 @@ extension DjVibeMeta on DjVibe {
         return 'Fresh Picks';
       case DjVibe.deepCuts:
         return 'Deep Cuts';
+      case DjVibe.deepFocus:
+        return 'Deep Focus';
       case DjVibe.chillFocus:
         return 'Studio Chill';
       case DjVibe.highEnergy:
@@ -300,6 +303,66 @@ class TasteProfile {
         (artistAffinity[artist] ?? 0.0) <= -4.0;
   }
 
+  /// Top learned positive artists ranked by local affinity score.
+  List<({String artist, double score})> topLearnedArtists({int limit = 5}) {
+    final items =
+        artistAffinity.entries
+            .where((e) => e.key.trim().length >= 2 && e.value > 0.4)
+            .map((e) => (artist: e.key, score: e.value))
+            .toList()
+          ..sort((a, b) => b.score.compareTo(a.score));
+    return items.take(limit).toList();
+  }
+
+  /// Top learned positive genres ranked by local affinity score.
+  List<({String genre, double score})> topLearnedGenres({int limit = 4}) {
+    final items =
+        genreAffinity.entries
+            .where((e) => e.key.trim().isNotEmpty && e.value > 0.25)
+            .map((e) => (genre: e.key, score: e.value))
+            .toList()
+          ..sort((a, b) => b.score.compareTo(a.score));
+    return items.take(limit).toList();
+  }
+
+  int get dislikedTrackCount =>
+      trackAffinity.values.where((v) => v <= -3.0).length;
+
+  int get dislikedArtistCount =>
+      artistAffinity.values.where((v) => v <= -4.0).length;
+
+  int get dislikedCount => dislikedTrackCount + dislikedArtistCount;
+
+  double get completionRate {
+    final total = totalCompletions + totalQuickSkips;
+    if (total <= 0) return 0.0;
+    return totalCompletions / total;
+  }
+
+  /// Clears all negative track and artist blocks so skipped or disliked cuts
+  /// can re-enter rotation cleanly. Returns the number of entries cleared.
+  int clearDisliked() {
+    int cleared = 0;
+    final badTracks = trackAffinity.entries
+        .where((e) => e.value <= -3.0)
+        .map((e) => e.key)
+        .toList();
+    for (final k in badTracks) {
+      trackAffinity.remove(k);
+      cleared++;
+    }
+    final badArtists = artistAffinity.entries
+        .where((e) => e.value <= -4.0)
+        .map((e) => e.key)
+        .toList();
+    for (final k in badArtists) {
+      artistAffinity.remove(k);
+      cleared++;
+    }
+    consecutiveQuickSkips = 0;
+    return cleared;
+  }
+
   Map<String, dynamic> toJson() => {
     'trackAffinity': trackAffinity,
     'artistAffinity': artistAffinity,
@@ -362,6 +425,10 @@ class DjSet {
   final bool includesDiscoveries;
   final String? spotlightArtist;
   final String? userPrompt;
+  final String? seedPlaylistName;
+  final String? seedTrackEntry;
+  final TrackEnergy? energyOverride;
+  final Map<String, String> trackReasons;
   final DateTime createdAt;
 
   const DjSet({
@@ -375,8 +442,19 @@ class DjSet {
     this.includesDiscoveries = false,
     this.spotlightArtist,
     this.userPrompt,
+    this.seedPlaylistName,
+    this.seedTrackEntry,
+    this.energyOverride,
+    this.trackReasons = const {},
     required this.createdAt,
   });
+
+  /// Concise curator note explaining why [entry] made this set, if available.
+  String? reasonFor(String entry) {
+    final key = normalizeTrackKey(entry);
+    if (key.isEmpty) return null;
+    return trackReasons[key];
+  }
 }
 
 /// Auto-generated personal Daily Mix derived from local taste clusters.
@@ -461,12 +539,14 @@ class DjService {
     return out;
   }
 
-  /// Sequences tracks with an intentional DJ arc and prevents consecutive same-artist repeats.
+  /// Sequences tracks with an intentional DJ arc and enforces a 2-track
+  /// artist cooldown window (including across set boundaries via [recentArtists]).
   static List<String> sequenceEnergyArc({
     required List<String> familiarPool,
     required List<String> discoveryPool,
     required double discoveryLevel,
     bool allowSameArtistBackToBack = false,
+    List<String> recentArtists = const [],
     int maxTracks = 8,
   }) {
     final level = discoveryLevel.clamp(0.0, 1.0);
@@ -478,23 +558,36 @@ class DjService {
 
     final result = <String>[];
     final usedKeys = <String>{};
-    String lastArtist = '';
+    final recentWindow = <String>[
+      for (final a in recentArtists)
+        if (a.trim().isNotEmpty) a.trim().toLowerCase(),
+    ];
+    if (recentWindow.length > 2) {
+      recentWindow.removeRange(0, recentWindow.length - 2);
+    }
 
     bool tryTake(List<String> source) {
-      for (int pass = 0; pass < 2; pass++) {
+      final lastArtist = recentWindow.isNotEmpty ? recentWindow.last : '';
+      // Pass 0: enforce 2-artist cooldown window.
+      // Pass 1: enforce no consecutive identical artist.
+      // Pass 2: accept any unused track so sets never starve on small libraries.
+      for (int pass = 0; pass < 3; pass++) {
         for (final item in source) {
           final k = _normKey(item);
           if (k.isEmpty || usedKeys.contains(k)) continue;
           final artist = _primaryArtistLower(item);
-          if (pass == 0 &&
-              !allowSameArtistBackToBack &&
-              artist.isNotEmpty &&
-              artist == lastArtist) {
-            continue;
+          if (!allowSameArtistBackToBack && artist.isNotEmpty) {
+            if (pass == 0 && recentWindow.contains(artist)) continue;
+            if (pass == 1 && artist == lastArtist) continue;
           }
           usedKeys.add(k);
           result.add(item);
-          lastArtist = artist;
+          if (artist.isNotEmpty) {
+            recentWindow.add(artist);
+            if (recentWindow.length > 2) {
+              recentWindow.removeAt(0);
+            }
+          }
           return true;
         }
       }
@@ -539,12 +632,13 @@ class DjService {
     final candidates = <DjVibe>[
       // Pivot mood immediately if user skipped multiple tracks quickly
       if (consecutiveQuickSkips >= 2)
-        (isLate ? DjVibe.chillFocus : DjVibe.freshDiscoveries),
+        (isLate ? DjVibe.deepFocus : DjVibe.freshDiscoveries),
       if (hasPlayCounts) DjVibe.heavyRotation,
       if (allowOnline) DjVibe.freshDiscoveries,
       if (hasTopArtists) DjVibe.artistSpotlight,
-      DjVibe.deepCuts,
+      if (isLate) DjVibe.deepFocus else DjVibe.deepCuts,
       if (isLate) DjVibe.chillFocus else DjVibe.highEnergy,
+      if (isLate) DjVibe.deepCuts else DjVibe.deepFocus,
       if (hasOffline) DjVibe.offlineRoadMix,
       if (isLate) DjVibe.highEnergy else DjVibe.chillFocus,
     ];
@@ -572,80 +666,195 @@ class DjService {
     return DiscoveryService.discoverSimilarTracks(query, limit: limit);
   }
 
-  /// Parses an "Ask the DJ" natural-language mood prompt into a concrete vibe + search focus.
-  static ({DjVibe vibe, String? discoveryQuery, String title}) parseMoodPrompt(
-    String rawPrompt,
-  ) {
+  static final RegExp _offlinePromptRe = RegExp(
+    r'\b(offline|flight|plane|downloaded|no internet)\b',
+  );
+  static final RegExp _focusPromptRe = RegExp(
+    r'\b(chess|coding|deep work|focus|study|synthwave|darkwave|soundtrack|instrumental|score|slowed)\b',
+  );
+  static final RegExp _highPromptRe = RegExp(
+    r'\b(gym|workout|run|running|hype|energy|party|phonk|montagem|techno|rave|fast)\b',
+  );
+  static final RegExp _chillPromptRe = RegExp(
+    r'\b(chill|rain|rainy|sleep|lofi|lo-fi|night|midnight|calm|acoustic)\b',
+  );
+  static final RegExp _throwbackPromptRe = RegExp(
+    r'\b(throwback|nostalgia|old|oldies|deep cuts|forgotten)\b',
+  );
+  static final RegExp _freshPromptRe = RegExp(
+    r'\b(surprise|fresh|discover|discovery|new music|new songs)\b',
+  );
+  static const Set<String> _genericMoodPlaylistWords = {
+    'chill',
+    'focus',
+    'throwback',
+    'party',
+    'workout',
+    'sleep',
+    'night',
+    'work',
+    'rain',
+    'part',
+    'music',
+    'songs',
+    'liked',
+  };
+
+  /// Parses an "Ask the DJ" natural-language mood prompt into a concrete vibe,
+  /// optional matched user playlist, and search focus.
+  static ({
+    DjVibe vibe,
+    String? discoveryQuery,
+    String title,
+    String? matchedPlaylist,
+  })
+  parseMoodPrompt(
+    String rawPrompt, {
+    Iterable<String> availablePlaylists = const [],
+  }) {
     final clean = rawPrompt.trim();
     final lower = clean.toLowerCase();
-    if (lower.contains('offline') ||
-        lower.contains('flight') ||
-        lower.contains('plane') ||
-        lower.contains('downloaded')) {
+
+    // 1. Offline requests always take priority so flights never queue online streams
+    if (_offlinePromptRe.hasMatch(lower)) {
       return (
         vibe: DjVibe.offlineRoadMix,
         discoveryQuery: null,
         title: 'Offline Session',
+        matchedPlaylist: null,
       );
     }
-    if (lower.contains('gym') ||
-        lower.contains('workout') ||
-        lower.contains('run') ||
-        lower.contains('hype') ||
-        lower.contains('energy') ||
-        lower.contains('party') ||
-        lower.contains('fast')) {
+
+    // 2. Exact or safe word-boundary match against non-empty user playlists
+    String? bestPlaylist;
+    int bestLen = 0;
+    for (final pl in availablePlaylists) {
+      final plLower = pl.trim().toLowerCase();
+      if (plLower.length < 3) continue;
+      final isExact = lower == plLower;
+      final explicitRef =
+          lower.contains('like $plLower') ||
+          lower.contains('playlist $plLower') ||
+          lower.contains('$plLower playlist') ||
+          lower.contains('from $plLower');
+      final safePhraseMatch =
+          plLower.length >= 5 &&
+          !_genericMoodPlaylistWords.contains(plLower) &&
+          RegExp('(?:^|\\W)${RegExp.escape(plLower)}(?:\$|\\W)')
+              .hasMatch(lower);
+      if (isExact || explicitRef || safePhraseMatch) {
+        if (plLower.length > bestLen) {
+          bestLen = plLower.length;
+          bestPlaylist = pl;
+        }
+      }
+    }
+    if (bestPlaylist != null) {
+      return (
+        vibe: DjVibe.autoMix,
+        discoveryQuery: null,
+        title: '$bestPlaylist DJ',
+        matchedPlaylist: bestPlaylist,
+      );
+    }
+
+    if (_focusPromptRe.hasMatch(lower)) {
+      return (
+        vibe: DjVibe.deepFocus,
+        discoveryQuery: lower.contains('chess')
+            ? 'dark synthwave atmospheric instrumental focus music'
+            : '$clean atmospheric focus music',
+        title: lower.contains('chess') ? 'Chess Focus' : 'Deep Focus',
+        matchedPlaylist: null,
+      );
+    }
+    if (_highPromptRe.hasMatch(lower)) {
       return (
         vibe: DjVibe.highEnergy,
         discoveryQuery: '$clean upbeat music',
         title: 'Energy Lift',
+        matchedPlaylist: null,
       );
     }
-    if (lower.contains('chill') ||
-        lower.contains('rain') ||
-        lower.contains('sleep') ||
-        lower.contains('study') ||
-        lower.contains('focus') ||
-        lower.contains('lofi') ||
-        lower.contains('night') ||
-        lower.contains('calm') ||
-        lower.contains('acoustic')) {
+    if (_chillPromptRe.hasMatch(lower)) {
       return (
         vibe: DjVibe.chillFocus,
         discoveryQuery: '$clean chill music',
         title: 'Custom Atmosphere',
+        matchedPlaylist: null,
       );
     }
-    if (lower.contains('throwback') ||
-        lower.contains('nostalgia') ||
-        lower.contains('old') ||
-        lower.contains('deep') ||
-        lower.contains('forgotten')) {
+    if (_throwbackPromptRe.hasMatch(lower)) {
       return (
         vibe: DjVibe.deepCuts,
         discoveryQuery: null,
         title: 'Throwback Vault',
+        matchedPlaylist: null,
       );
     }
-    if (lower.contains('surprise') ||
-        lower.contains('new') ||
-        lower.contains('fresh') ||
-        lower.contains('discover')) {
+    if (_freshPromptRe.hasMatch(lower)) {
       return (
         vibe: DjVibe.freshDiscoveries,
         discoveryQuery: '$clean indie electronic music',
         title: 'Surprise Discovery',
+        matchedPlaylist: null,
       );
     }
     return (
       vibe: DjVibe.freshDiscoveries,
       discoveryQuery: '$clean playlist songs',
       title: clean.length > 26 ? '${clean.substring(0, 23)}...' : clean,
+      matchedPlaylist: null,
     );
   }
 
-  /// Builds a curated 6-8 track DJ set powered by Taste Memory, real genres,
-  /// selectable DJ persona, discovery dial, mood prompt, and optional BYOK AI host.
+  static List<String> _prioritizeEnergy(
+    List<String> pool,
+    TrackEnergy? target,
+    String? Function(String entry) genreOf,
+  ) {
+    if (target == null || pool.length <= 1) return pool;
+    final matching = <String>[];
+    final rest = <String>[];
+    for (final entry in pool) {
+      if (DiscoveryService.classifyEnergy(entry, genre: genreOf(entry)) ==
+          target) {
+        matching.add(entry);
+      } else {
+        rest.add(entry);
+      }
+    }
+    return [...matching, ...rest];
+  }
+
+  static List<String> _extractDistinctSeedArtists(
+    Iterable<String> entries, {
+    int limit = 3,
+    Random? rng,
+  }) {
+    final counts = <String, int>{};
+    final display = <String, String>{};
+    for (final e in entries) {
+      final parsed = splitTrackArtistTitle(e);
+      final primary = DiscoveryService.primaryArtistName(parsed.artist);
+      if (primary.length >= 2) {
+        final k = primary.toLowerCase();
+        display.putIfAbsent(k, () => primary);
+        counts[k] = (counts[k] ?? 0) + 1;
+      }
+    }
+    final ordered = counts.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+    final pool = ordered.take(8).map((e) => display[e.key]!).toList();
+    if (rng != null && pool.length > limit) {
+      pool.shuffle(rng);
+    }
+    return pool.take(limit).toList();
+  }
+
+  /// Builds a curated 6-8 track DJ set powered by Taste Memory, playlist
+  /// co-occurrence, multi-seed discovery, live energy steering, selectable DJ
+  /// persona, discovery dial, mood prompt, and optional BYOK AI host.
   static Future<DjSet?> buildSet({
     required DjVibe requestedVibe,
     required List<String> offlineTracks,
@@ -654,14 +863,19 @@ class DjService {
     required List<String> recentlyPlayed,
     required Map<String, int> playCounts,
     required List<({String artist, List<String> tracks})> topArtists,
+    Map<String, List<String>> playlistGroups = const {},
     Map<String, TrackMetadata> trackMetadata = const {},
     TasteProfile? tasteProfile,
     DjPersona persona = DjPersona.noir,
     double discoveryLevel = 0.35,
     String? userPrompt,
+    String? seedPlaylistName,
+    String? seedTrackEntry,
+    TrackEnergy? energyOverride,
     DjAiConfig? aiConfig,
     List<DjVibe> recentVibes = const [],
     Set<String> recentTrackKeys = const {},
+    List<String> recentArtists = const [],
     bool allowOnline = true,
     int setNumber = 1,
     int? hourOverride,
@@ -684,6 +898,37 @@ class DjService {
       }
     }
 
+    Future<List<String>> safeFetchMultiSeed(
+      List<String> seeds, {
+      String? fallbackQuery,
+      int limit = 10,
+    }) async {
+      if (!allowOnline) return const [];
+      if (radioFetcher != null) {
+        final q =
+            fallbackQuery ??
+            (seeds.isNotEmpty
+                ? '${seeds.first} similar songs'
+                : _timeOfDayDiscoveryQuery(hour));
+        return safeFetchRadio(q, limit: limit);
+      }
+      if (seeds.length >= 2) {
+        try {
+          final multi = await DiscoveryService.discoverMultiSeedTracks(
+            seeds,
+            limit: limit,
+          ).timeout(const Duration(seconds: 7));
+          if (multi.isNotEmpty) return multi;
+        } catch (_) {}
+      }
+      final q =
+          fallbackQuery ??
+          (seeds.isNotEmpty
+              ? '${seeds.first} similar songs'
+              : _timeOfDayDiscoveryQuery(hour));
+      return safeFetchRadio(q, limit: limit);
+    }
+
     String? genreOf(String entry) {
       final key = artCacheKeyForQuery(entry);
       return trackMetadata[key]?.genre;
@@ -692,6 +937,17 @@ class DjService {
     String? albumOf(String entry) {
       final key = artCacheKeyForQuery(entry);
       return trackMetadata[key]?.album;
+    }
+
+    // Build O(N) playlist membership index for co-occurrence intelligence
+    final trackToPlaylists = <String, Set<String>>{};
+    for (final kv in playlistGroups.entries) {
+      for (final t in kv.value) {
+        final k = _normKey(t);
+        if (k.isNotEmpty) {
+          trackToPlaylists.putIfAbsent(k, () => <String>{}).add(kv.key);
+        }
+      }
     }
 
     final rawCollection = _dedupePool([
@@ -707,24 +963,69 @@ class DjService {
         ? filteredOutDisliked
         : rawCollection;
 
-    // Resolve natural-language mood prompt when present
+    // Resolve natural-language mood prompt (only matching non-empty user playlists)
+    final nonEmptyPlaylists = playlistGroups.entries
+        .where((e) => e.value.isNotEmpty)
+        .map((e) => e.key);
     final parsedPrompt = (userPrompt != null && userPrompt.trim().isNotEmpty)
-        ? parseMoodPrompt(userPrompt)
+        ? parseMoodPrompt(userPrompt, availablePlaylists: nonEmptyPlaylists)
         : null;
 
-    final effectiveVibe = parsedPrompt != null
-        ? parsedPrompt.vibe
-        : (requestedVibe == DjVibe.autoMix
-              ? pickNextVibe(
-                  recentVibes: recentVibes,
-                  hasOffline: offlineTracks.isNotEmpty,
-                  hasPlayCounts: playCounts.values.any((c) => c > 0),
-                  hasTopArtists: topArtists.isNotEmpty,
-                  allowOnline: allowOnline,
-                  hourOverride: hour,
-                  consecutiveQuickSkips: taste.consecutiveQuickSkips,
+    final forceOfflineOnly =
+        requestedVibe == DjVibe.offlineRoadMix ||
+        parsedPrompt?.vibe == DjVibe.offlineRoadMix;
+
+    final candidateSeedPlaylist = forceOfflineOnly
+        ? null
+        : (seedPlaylistName ?? parsedPrompt?.matchedPlaylist);
+    final activeSeedPlaylist =
+        (candidateSeedPlaylist != null &&
+            (playlistGroups[candidateSeedPlaylist]?.isNotEmpty ?? false))
+        ? candidateSeedPlaylist
+        : null;
+    final activeSeedTrack =
+        (!forceOfflineOnly &&
+            seedTrackEntry != null &&
+            seedTrackEntry.trim().isNotEmpty)
+        ? seedTrackEntry.trim()
+        : null;
+
+    DjVibe inferPlaylistVibe(List<String> tracks) {
+      if (tracks.isEmpty) return DjVibe.deepFocus;
+      int chillCount = 0;
+      int highCount = 0;
+      for (final t in tracks) {
+        final e = DiscoveryService.classifyEnergy(t, genre: genreOf(t));
+        if (e == TrackEnergy.chill) chillCount++;
+        if (e == TrackEnergy.high) highCount++;
+      }
+      if (highCount * 2 >= tracks.length) return DjVibe.highEnergy;
+      if (chillCount * 2 >= tracks.length) return DjVibe.chillFocus;
+      return DjVibe.deepFocus;
+    }
+
+    final effectiveVibe = forceOfflineOnly
+        ? DjVibe.offlineRoadMix
+        : (activeSeedPlaylist != null && requestedVibe == DjVibe.autoMix
+              ? inferPlaylistVibe(
+                  playlistGroups[activeSeedPlaylist] ?? const [],
                 )
-              : requestedVibe);
+              : (parsedPrompt != null && parsedPrompt.vibe != DjVibe.autoMix
+                    ? parsedPrompt.vibe
+                    : (requestedVibe == DjVibe.autoMix
+                          ? pickNextVibe(
+                              recentVibes: recentVibes,
+                              hasOffline: offlineTracks.isNotEmpty,
+                              hasPlayCounts: playCounts.values.any(
+                                (c) => c > 0,
+                              ),
+                              hasTopArtists: topArtists.isNotEmpty,
+                              allowOnline: allowOnline,
+                              hourOverride: hour,
+                              consecutiveQuickSkips:
+                                  taste.consecutiveQuickSkips,
+                            )
+                          : requestedVibe)));
 
     List<String> filterFresh(List<String> pool) {
       if (recentTrackKeys.isEmpty) return pool;
@@ -734,17 +1035,37 @@ class DjService {
       return fresh.length >= 4 ? fresh : pool;
     }
 
-    List<String> rankByTaste(List<String> pool) {
+    List<String> rankByTaste(
+      List<String> pool, {
+      Set<String> coPlaylists = const {},
+      Set<String> bridgeArtists = const {},
+    }) {
       final copy = List<String>.from(pool);
-      final scores = <String, double>{
-        for (final e in copy)
-          e: taste.scoreFor(
-            entry: e,
-            playCount: playCounts[e] ?? 0,
-            genre: genreOf(e),
-            period: period,
-          ),
-      };
+      final scores = <String, double>{};
+      for (final e in copy) {
+        double s = taste.scoreFor(
+          entry: e,
+          playCount: playCounts[e] ?? 0,
+          genre: genreOf(e),
+          period: period,
+        );
+        if (coPlaylists.isNotEmpty) {
+          final pls = trackToPlaylists[_normKey(e)];
+          if (pls != null && pls.any(coPlaylists.contains)) {
+            s += 4.5;
+          }
+        }
+        if (bridgeArtists.isNotEmpty &&
+            bridgeArtists.contains(_primaryArtistLower(e))) {
+          s += 2.2;
+        }
+        if (energyOverride != null &&
+            DiscoveryService.classifyEnergy(e, genre: genreOf(e)) ==
+                energyOverride) {
+          s += 3.5;
+        }
+        scores[e] = s;
+      }
       copy.sort((a, b) => (scores[b] ?? 0.0).compareTo(scores[a] ?? 0.0));
       return copy;
     }
@@ -754,9 +1075,124 @@ class DjService {
     String title = parsedPrompt?.title ?? effectiveVibe.label;
     String? spotlightArtist;
     bool allowSameArtist = false;
+    final seedArtistNames = <String>[];
+    final seedPlaylistKeys = <String>{};
+    Set<String> anchorPlaylists = const {};
 
-    // If user typed a prompt naming an artist/keyword in their library, prioritize matching local cuts!
-    if (parsedPrompt != null && userPrompt != null) {
+    // 1. Playlist-seeded session (explicit 1-tap OR matched from prompt)
+    if (activeSeedPlaylist != null) {
+      final rawSeed = _dedupePool(
+        playlistGroups[activeSeedPlaylist] ?? const [],
+      );
+      final cleanSeed = rawSeed.where((e) => !taste.isDisliked(e)).toList();
+      final seedPool = cleanSeed.length >= 3 ? cleanSeed : rawSeed;
+      for (final s in seedPool) {
+        seedPlaylistKeys.add(_normKey(s));
+      }
+      final seedArtistsSet = seedPool
+          .map(_primaryArtistLower)
+          .where((a) => a.isNotEmpty)
+          .toSet();
+      final rankedSeed = filterFresh(rankByTaste(seedPool));
+      // Blend top-taste picks with light shuffle so endless refills stay varied
+      final primaryChunk = List<String>.from(rankedSeed.take(18))..shuffle(rng);
+      // Soft bridge: other library tracks by artists represented in the playlist
+      final bridgePool = filterFresh(
+        rankByTaste(
+          collection
+              .where(
+                (e) =>
+                    !seedPlaylistKeys.contains(_normKey(e)) &&
+                    seedArtistsSet.contains(_primaryArtistLower(e)),
+              )
+              .toList(),
+        ),
+      );
+      familiarPool = [...primaryChunk, ...bridgePool.take(4)];
+      title = '$activeSeedPlaylist DJ';
+      seedArtistNames.addAll(
+        _extractDistinctSeedArtists(seedPool, limit: 3, rng: rng),
+      );
+      if (allowOnline && discoveryLevel > 0.05 && seedArtistNames.isNotEmpty) {
+        final radio = await safeFetchMultiSeed(
+          seedArtistNames,
+          fallbackQuery: '${seedArtistNames.first} similar songs',
+          limit: 10,
+        );
+        discoveryPool = radio
+            .where(
+              (r) =>
+                  !recentTrackKeys.contains(_normKey(r)) &&
+                  !taste.isDisliked(r),
+            )
+            .toList();
+      }
+    } else if (activeSeedTrack != null) {
+      // 2. Track-seeded session ("Start Muse DJ from track")
+      final seedParsed = splitTrackArtistTitle(activeSeedTrack);
+      final seedKey = _normKey(activeSeedTrack);
+      final seedArtist = _primaryArtistLower(activeSeedTrack);
+      final seedGenre = (genreOf(activeSeedTrack) ?? '').toLowerCase();
+      final seedEnergy = DiscoveryService.classifyEnergy(
+        activeSeedTrack,
+        genre: seedGenre,
+      );
+      anchorPlaylists = trackToPlaylists[seedKey] ?? const {};
+      final relatedLocal = collection.where((e) {
+        final k = _normKey(e);
+        if (k == seedKey) return false;
+        if (anchorPlaylists.isNotEmpty &&
+            (trackToPlaylists[k]?.any(anchorPlaylists.contains) ?? false)) {
+          return true;
+        }
+        if (seedArtist.isNotEmpty && _primaryArtistLower(e) == seedArtist) {
+          return true;
+        }
+        if (seedGenre.isNotEmpty &&
+            (genreOf(e) ?? '').toLowerCase() == seedGenre) {
+          return true;
+        }
+        return DiscoveryService.classifyEnergy(e, genre: genreOf(e)) ==
+            seedEnergy;
+      }).toList();
+      final rankedLocal = filterFresh(
+        rankByTaste(
+          relatedLocal.length >= 4 ? relatedLocal : collection,
+          coPlaylists: anchorPlaylists,
+          bridgeArtists: seedArtist.isNotEmpty ? {seedArtist} : const {},
+        ),
+      );
+      final opener = (setNumber == 1 && !recentTrackKeys.contains(seedKey))
+          ? [activeSeedTrack]
+          : const <String>[];
+      familiarPool = [...opener, ...rankedLocal.take(14)];
+      final shortTitle = seedParsed.title.length > 22
+          ? '${seedParsed.title.substring(0, 19)}...'
+          : seedParsed.title;
+      title = '$shortTitle Radio';
+      if (seedParsed.artist.isNotEmpty) {
+        seedArtistNames.add(
+          DiscoveryService.primaryArtistName(seedParsed.artist),
+        );
+      }
+      if (allowOnline) {
+        final query = seedParsed.artist.isNotEmpty
+            ? '${DiscoveryService.primaryArtistName(seedParsed.artist)} similar songs'
+            : '${seedParsed.title} similar songs';
+        final radio = await safeFetchRadio(query, limit: 10);
+        discoveryPool = radio
+            .where(
+              (r) =>
+                  _normKey(r) != seedKey &&
+                  !recentTrackKeys.contains(_normKey(r)) &&
+                  !taste.isDisliked(r),
+            )
+            .toList();
+      }
+    } else if (!forceOfflineOnly &&
+        parsedPrompt != null &&
+        userPrompt != null) {
+      // 3. Natural-language prompt matching local cuts + online discovery
       final terms = userPrompt
           .toLowerCase()
           .split(RegExp(r'\s+'))
@@ -769,7 +1205,7 @@ class DjService {
         return terms.any(hay.contains);
       }).toList();
       if (localPromptHits.isNotEmpty) {
-        familiarPool = rankByTaste(localPromptHits);
+        familiarPool = filterFresh(rankByTaste(localPromptHits));
       }
       if (allowOnline && parsedPrompt.discoveryQuery != null) {
         final radio = await safeFetchRadio(
@@ -777,12 +1213,24 @@ class DjService {
           limit: 10,
         );
         discoveryPool = radio
-            .where((r) => !recentTrackKeys.contains(_normKey(r)))
+            .where(
+              (r) =>
+                  !recentTrackKeys.contains(_normKey(r)) &&
+                  !taste.isDisliked(r),
+            )
             .toList();
       }
     }
 
-    if (familiarPool.isEmpty && discoveryPool.isEmpty) {
+    // Supplement thin prompt matches (<4 total candidates) with the resolved vibe
+    // so prompts never collapse into a 1-track set when offline or sparse.
+    final promptHitsSeed = List<String>.from(familiarPool);
+    final needsVibeFill =
+        (familiarPool.length + discoveryPool.length) < 4 &&
+        activeSeedPlaylist == null &&
+        activeSeedTrack == null;
+    if (needsVibeFill) {
+      final preservedTitle = parsedPrompt?.title;
       switch (effectiveVibe) {
         case DjVibe.offlineRoadMix:
           familiarPool = filterFresh(rankByTaste(_dedupePool(offlineTracks)));
@@ -844,18 +1292,26 @@ class DjService {
           break;
 
         case DjVibe.freshDiscoveries:
-          final seedArtist = topArtists.isNotEmpty
-              ? topArtists[rng.nextInt(min(4, topArtists.length))].artist
-              : null;
+          final multiSeeds = topArtists.isNotEmpty
+              ? (List<String>.from(
+                  topArtists.take(6).map((a) => a.artist),
+                )..shuffle(rng)).take(3).toList()
+              : const <String>[];
+          seedArtistNames.addAll(multiSeeds);
+          final seedArtist = multiSeeds.isNotEmpty ? multiSeeds.first : null;
           final favGenre = taste.topGenre();
-          final query = seedArtist != null
+          final fallbackQuery = seedArtist != null
               ? '$seedArtist similar songs'
               : (favGenre != null
                     ? '$favGenre music hits'
                     : _timeOfDayDiscoveryQuery(hour));
           familiarPool = filterFresh(rankByTaste(collection)).take(6).toList();
           if (allowOnline) {
-            final radio = await safeFetchRadio(query, limit: 10);
+            final radio = await safeFetchMultiSeed(
+              multiSeeds,
+              fallbackQuery: fallbackQuery,
+              limit: 10,
+            );
             if (radio.isNotEmpty) {
               final existing = collection.map(_normKey).toSet();
               final brandNew = <String>[];
@@ -863,7 +1319,8 @@ class DjService {
                 final k = _normKey(r);
                 if (k.isNotEmpty &&
                     !recentTrackKeys.contains(k) &&
-                    !existing.contains(k)) {
+                    !existing.contains(k) &&
+                    !taste.isDisliked(r)) {
                   brandNew.add(r);
                 }
               }
@@ -872,6 +1329,43 @@ class DjService {
                   ? 'Inspired by $seedArtist'
                   : 'Fresh Picks';
             }
+          }
+          break;
+
+        case DjVibe.deepFocus:
+          final focusMatched = collection.where((e) {
+            final energy = DiscoveryService.classifyEnergy(
+              e,
+              genre: genreOf(e),
+            );
+            final nameLower = songDisplayName(e).toLowerCase();
+            final genreLower = (genreOf(e) ?? '').toLowerCase();
+            return energy != TrackEnergy.high ||
+                nameLower.contains('slowed') ||
+                genreLower.contains('synthwave') ||
+                genreLower.contains('soundtrack') ||
+                genreLower.contains('classical');
+          }).toList();
+          familiarPool = filterFresh(
+            rankByTaste(focusMatched.length >= 4 ? focusMatched : collection),
+          );
+          if (familiarPool.length > 10) {
+            familiarPool = List<String>.from(familiarPool.take(16))
+              ..shuffle(rng);
+          }
+          title = parsedPrompt?.title ?? 'Deep Focus';
+          if (allowOnline && discoveryLevel >= 0.20) {
+            final focusSeeds = _extractDistinctSeedArtists(
+              familiarPool,
+              limit: 3,
+              rng: rng,
+            );
+            seedArtistNames.addAll(focusSeeds);
+            discoveryPool = await safeFetchMultiSeed(
+              focusSeeds,
+              fallbackQuery: 'dark synthwave atmospheric focus instrumental',
+              limit: 8,
+            );
           }
           break;
 
@@ -892,7 +1386,7 @@ class DjService {
               ..shuffle(rng);
           }
           title = isChill ? _chillTitleForHour(hour) : 'High Voltage';
-          if (allowOnline && discoveryLevel >= 0.25) {
+          if (allowOnline && discoveryLevel >= 0.25 && discoveryPool.isEmpty) {
             final q = isChill
                 ? 'chill atmospheric indie electronic music'
                 : 'upbeat electronic synthwave high energy music';
@@ -900,6 +1394,32 @@ class DjService {
           }
           break;
       }
+      if (promptHitsSeed.isNotEmpty && !forceOfflineOnly) {
+        familiarPool = _dedupePool([...promptHitsSeed, ...familiarPool]);
+      }
+      if (preservedTitle != null && preservedTitle.isNotEmpty) {
+        title = preservedTitle;
+      }
+    }
+
+    // Apply live energy steering override while preserving the pinned seed opener
+    if (energyOverride != null) {
+      if (activeSeedTrack != null &&
+          setNumber == 1 &&
+          familiarPool.isNotEmpty &&
+          _normKey(familiarPool.first) == _normKey(activeSeedTrack)) {
+        familiarPool = [
+          familiarPool.first,
+          ..._prioritizeEnergy(
+            familiarPool.sublist(1),
+            energyOverride,
+            genreOf,
+          ),
+        ];
+      } else {
+        familiarPool = _prioritizeEnergy(familiarPool, energyOverride, genreOf);
+      }
+      discoveryPool = _prioritizeEnergy(discoveryPool, energyOverride, genreOf);
     }
 
     // Determine effective discovery ratio respecting Offline Road Mix
@@ -907,13 +1427,16 @@ class DjService {
         ? 0.0
         : (effectiveVibe == DjVibe.freshDiscoveries
               ? max(discoveryLevel, 0.65)
-              : discoveryLevel);
+              : (activeSeedTrack != null
+                    ? max(discoveryLevel, 0.40)
+                    : discoveryLevel));
 
     var tracks = sequenceEnergyArc(
       familiarPool: familiarPool,
       discoveryPool: discoveryPool,
       discoveryLevel: effectiveDiscovery,
       allowSameArtistBackToBack: allowSameArtist,
+      recentArtists: recentArtists,
       maxTracks: 8,
     );
 
@@ -924,6 +1447,7 @@ class DjService {
         familiarPool: fallback,
         discoveryPool: const [],
         discoveryLevel: 0.0,
+        recentArtists: recentArtists,
         maxTracks: 8,
       );
       title = _timeOfDaySetTitle(hour);
@@ -949,6 +1473,64 @@ class DjService {
     final firstPlays = playCounts[firstTrack] ?? 0;
     final topGenre = taste.topGenre();
     final periodHabitArtist = taste.topArtistForPeriod(period);
+    final periodLabel = TasteProfile.periodDisplayName(period);
+
+    // Compute concise, truthful per-track curator reasons ("Why DJ picked this")
+    final trackReasons = <String, String>{};
+    final primarySeedArtist = seedArtistNames.isNotEmpty
+        ? seedArtistNames.first
+        : null;
+    for (final t in tracks) {
+      final k = _normKey(t);
+      if (k.isEmpty) continue;
+      final isDiscovery = !collectionKeys.contains(k);
+      final plays = playCounts[t] ?? 0;
+      final artistLower = _primaryArtistLower(t);
+      final g = genreOf(t);
+      final daysSince = taste.daysSinceLastPlayed(t);
+
+      String reason;
+      if (activeSeedTrack != null && k == _normKey(activeSeedTrack)) {
+        reason = 'Session anchor track';
+      } else if (activeSeedPlaylist != null && seedPlaylistKeys.contains(k)) {
+        reason = 'From $activeSeedPlaylist';
+      } else if (isDiscovery) {
+        reason = primarySeedArtist != null
+            ? 'Similar to $primarySeedArtist'
+            : 'Fresh discovery for this vibe';
+      } else if (spotlightArtist != null &&
+          artistLower.contains(spotlightArtist.toLowerCase())) {
+        reason = '$spotlightArtist spotlight';
+      } else if (plays >= 4) {
+        reason = 'Heavy rotation · $plays plays';
+      } else if (effectiveVibe == DjVibe.deepCuts &&
+          daysSince != null &&
+          daysSince >= 7) {
+        reason = 'Untouched for $daysSince days';
+      } else if (anchorPlaylists.isNotEmpty &&
+          (trackToPlaylists[k]?.any(anchorPlaylists.contains) ?? false)) {
+        final shared = trackToPlaylists[k]!.firstWhere(
+          anchorPlaylists.contains,
+        );
+        reason = 'Pairs well via $shared';
+      } else if (periodHabitArtist != null &&
+          artistLower.contains(periodHabitArtist)) {
+        reason = 'Your $periodLabel favorite';
+      } else if (energyOverride != null &&
+          DiscoveryService.classifyEnergy(t, genre: g) == energyOverride) {
+        reason =
+            'Tuned to ${DiscoveryService.energyLabel(energyOverride).toLowerCase()} energy';
+      } else if (topGenre != null && g != null && g.toLowerCase() == topGenre) {
+        reason = 'Matches your $g taste';
+      } else if (effectiveVibe == DjVibe.offlineRoadMix) {
+        reason = 'Saved offline on device';
+      } else if (effectiveVibe == DjVibe.deepFocus) {
+        reason = 'Deep focus flow';
+      } else {
+        reason = 'Curated for ${effectiveVibe.label}';
+      }
+      trackReasons[k] = reason;
+    }
 
     String commentary = composePersonaCommentary(
       persona: persona,
@@ -958,12 +1540,16 @@ class DjService {
       firstArtist: firstParsed.artist,
       firstAlbum: firstAlbum,
       firstPlays: firstPlays,
-      periodLabel: TasteProfile.periodDisplayName(period),
+      periodLabel: periodLabel,
       periodHabitArtist: periodHabitArtist,
       topGenre: topGenre,
       consecutiveQuickSkips: taste.consecutiveQuickSkips,
       daysSinceFirst: taste.daysSinceLastPlayed(firstTrack),
       userPrompt: userPrompt,
+      seedPlaylistName: activeSeedPlaylist,
+      seedTrackTitle: activeSeedTrack != null
+          ? splitTrackArtistTitle(activeSeedTrack).title
+          : null,
       includesDiscoveries: includesDiscoveries,
       discoveryLevel: effectiveDiscovery,
     );
@@ -974,7 +1560,8 @@ class DjService {
         if (topArtists.isNotEmpty)
           'Top artists: ${topArtists.take(3).map((a) => a.artist).join(", ")}',
         if (topGenre != null) 'Top genre: $topGenre',
-        'Time of day: ${TasteProfile.periodDisplayName(period)}',
+        if (activeSeedPlaylist != null) 'Seed playlist: $activeSeedPlaylist',
+        'Time of day: $periodLabel',
         if (taste.consecutiveQuickSkips >= 2) 'Just skipped two tracks quickly',
       ].join('. ');
       final aiLine = await DjAiHost.generateCommentary(
@@ -992,9 +1579,11 @@ class DjService {
       }
     }
 
-    final subtitle = includesDiscoveries
-        ? '${tracks.length} tracks · ${persona.displayName} mix with fresh picks'
-        : '${tracks.length} tracks · ${persona.displayName} from your library';
+    final subtitle = activeSeedPlaylist != null
+        ? '${tracks.length} tracks · Seeded from $activeSeedPlaylist'
+        : (includesDiscoveries
+              ? '${tracks.length} tracks · ${persona.displayName} mix with fresh picks'
+              : '${tracks.length} tracks · ${persona.displayName} from your library');
 
     return DjSet(
       id: 'dj_${DateTime.now().millisecondsSinceEpoch}_$setNumber',
@@ -1009,6 +1598,10 @@ class DjService {
       userPrompt: userPrompt?.trim().isNotEmpty == true
           ? userPrompt!.trim()
           : null,
+      seedPlaylistName: activeSeedPlaylist,
+      seedTrackEntry: activeSeedTrack,
+      energyOverride: energyOverride,
+      trackReasons: trackReasons,
       createdAt: DateTime.now(),
     );
   }
@@ -1029,6 +1622,8 @@ class DjService {
     int consecutiveQuickSkips = 0,
     int? daysSinceFirst,
     String? userPrompt,
+    String? seedPlaylistName,
+    String? seedTrackTitle,
     bool includesDiscoveries = false,
     double discoveryLevel = 0.35,
   }) {
@@ -1038,6 +1633,30 @@ class DjService {
     final albumBit = (firstAlbum != null && firstAlbum.isNotEmpty)
         ? ' off $firstAlbum'
         : '';
+
+    if (seedPlaylistName != null && seedPlaylistName.trim().isNotEmpty) {
+      final pl = seedPlaylistName.trim();
+      switch (persona) {
+        case DjPersona.noir:
+          return 'Pulling threads from "$pl" with matching picks around it. Starting with $trackRef$albumBit.';
+        case DjPersona.pulse:
+          return 'Locked onto "$pl" and mixing fresh cuts into the run. Opening with $trackRef.';
+        case DjPersona.echo:
+          return 'Anchored to "$pl" playlist DNA. Sequence opens with $trackRef.';
+      }
+    }
+
+    if (seedTrackTitle != null && seedTrackTitle.trim().isNotEmpty) {
+      final st = seedTrackTitle.trim();
+      switch (persona) {
+        case DjPersona.noir:
+          return 'Building an endless tunnel out of "$st". Setting the needle on $trackRef$albumBit.';
+        case DjPersona.pulse:
+          return 'Launching custom radio around "$st". First up: $trackRef.';
+        case DjPersona.echo:
+          return 'Acoustic neighborhood mapped from "$st". Opening with $trackRef.';
+      }
+    }
 
     if (userPrompt != null && userPrompt.trim().isNotEmpty) {
       final p = userPrompt.trim();
@@ -1070,6 +1689,17 @@ class DjService {
           return 'All offline downloads ready to roll. First up: $trackRef.';
         case DjPersona.echo:
           return '100% local library sequence. Opening track: $trackRef.';
+      }
+    }
+
+    if (vibe == DjVibe.deepFocus) {
+      switch (persona) {
+        case DjPersona.noir:
+          return 'Keeping the room locked in for long focus runs. Starting with $trackRef$albumBit.';
+        case DjPersona.pulse:
+          return 'Zero distractions, steady pulse. Locking in with $trackRef.';
+        case DjPersona.echo:
+          return 'Deep focus sequence balanced for unbroken flow. Opening with $trackRef.';
       }
     }
 

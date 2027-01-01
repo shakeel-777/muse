@@ -711,6 +711,32 @@ extension MuseControllerLibrary on MuseController {
         _batchDownload = _batchDownload.copyWith(label: newName);
       }
     }
+    if (_djSeedPlaylist == oldName) {
+      _djSeedPlaylist = newName;
+    }
+    if (_djPendingSeedPlaylist == oldName) {
+      _djPendingSeedPlaylist = newName;
+    }
+    if (_currentDjSet?.seedPlaylistName == oldName) {
+      final cur = _currentDjSet!;
+      _currentDjSet = DjSet(
+        id: cur.id,
+        vibe: cur.vibe,
+        persona: cur.persona,
+        title: '$newName DJ',
+        subtitle: '${cur.tracks.length} tracks · Seeded from $newName',
+        commentary: cur.commentary,
+        tracks: cur.tracks,
+        includesDiscoveries: cur.includesDiscoveries,
+        spotlightArtist: cur.spotlightArtist,
+        userPrompt: cur.userPrompt,
+        seedPlaylistName: newName,
+        seedTrackEntry: cur.seedTrackEntry,
+        energyOverride: cur.energyOverride,
+        trackReasons: cur.trackReasons,
+        createdAt: cur.createdAt,
+      );
+    }
     _invalidateCollectionCaches();
     _notify();
     try {
@@ -732,6 +758,16 @@ extension MuseControllerLibrary on MuseController {
     _playlistSourceUrls.remove(name);
     if (_batchTargetPlaylist == name) {
       _batchTargetPlaylist = null;
+    }
+    if (_djSeedPlaylist == name) {
+      _djSeedPlaylist = null;
+      if (_djActivePrompt != null &&
+          _djActivePrompt!.toLowerCase().contains(name.toLowerCase())) {
+        _djActivePrompt = null;
+      }
+    }
+    if (_djPendingSeedPlaylist == name) {
+      _djPendingSeedPlaylist = null;
     }
     _invalidateCollectionCaches();
     _notify();

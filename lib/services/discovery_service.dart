@@ -16,21 +16,54 @@ class DiscoveryService {
   static final Map<String, List<String>> _relatedArtistsCache = {};
   static final Map<String, List<String>> _artistTopTracksCache = {};
   static final RegExp _chillWordRe = RegExp(
-    r'\b(acoustic|piano|lofi|lo-fi|ambient|rain|lullaby|slow|quiet|calm|sleep|midnight|ballad)\b',
+    r'\b(acoustic|piano|lofi|lo-fi|ambient|rain|lullaby|slow|slowed|quiet|calm|sleep|midnight|ballad|solitude|snowfall|nocturne|interlude|instrumental|score)\b',
   );
   static final RegExp _highWordRe = RegExp(
-    r'\b(remix|club|dance|party|workout|run|hype|drive|bass|turbo|electric|anthem)\b',
+    r'\b(remix|club|dance|party|workout|run|hype|drive|bass|turbo|electric|anthem|phonk|montagem|funk|techno|hardstyle)\b',
+  );
+  static final RegExp _explicitHighClubRe = RegExp(
+    r'\b(remix|club|techno|hardstyle|workout|hype|rave)\b',
+  );
+  static final RegExp _collabSplitRe = RegExp(
+    r',|&|\bfeat\.?\b|\bft\.?\b|\s+x\s+(?=\S)',
+    caseSensitive: false,
   );
 
+  static String energyLabel(TrackEnergy energy) {
+    switch (energy) {
+      case TrackEnergy.chill:
+        return 'Chill';
+      case TrackEnergy.balanced:
+        return 'Balanced';
+      case TrackEnergy.high:
+        return 'High';
+    }
+  }
+
+  /// Extracts a clean single primary artist name from collaborative credits
+  /// such as "VØJ & Narvent" or "Billie Eilish, Khalid" for higher Deezer hit rates.
+  static String primaryArtistName(String raw) {
+    final cleaned = raw.trim();
+    if (cleaned.isEmpty) return '';
+    final primary = cleaned.split(_collabSplitRe).first.trim();
+    return primary.length >= 2 ? primary : cleaned;
+  }
+
   /// Classifies a track into chill / balanced / high energy using real genre
-  /// metadata plus restrained title mood signals.
+  /// metadata plus restrained track-title mood signals (avoiding artist-name misfires).
   static TrackEnergy classifyEnergy(String entry, {String? genre}) {
     final g = (genre ?? '').trim().toLowerCase();
-    final name = songDisplayName(entry).toLowerCase();
+    final fullName = songDisplayName(entry);
+    final dashIdx = fullName.indexOf(' - ');
+    final titleLower =
+        (dashIdx > 0 ? fullName.substring(dashIdx + 3) : fullName)
+            .toLowerCase();
+    final fullLower = fullName.toLowerCase();
 
     const chillGenres = [
       'ambient',
       'classical',
+      'neo-classical',
       'jazz',
       'acoustic',
       'singer/songwriter',
@@ -40,7 +73,13 @@ class DiscoveryService {
       'lofi',
       'lo-fi',
       'soundtrack',
+      'score',
+      'instrumental',
       'folk',
+      'indie folk',
+      'dream pop',
+      'shoegaze',
+      'post-rock',
       'blues',
       'easy listening',
     ];
@@ -53,6 +92,11 @@ class DiscoveryService {
       'hip-hop/rap',
       'hip-hop',
       'rap',
+      'trap',
+      'phonk',
+      'funk',
+      'baile funk',
+      'brazilian funk',
       'metal',
       'hard rock',
       'punk',
@@ -61,11 +105,15 @@ class DiscoveryService {
       'synthwave',
       'edm',
     ];
-    if (_chillWordRe.hasMatch(name)) return TrackEnergy.chill;
-    if (_highWordRe.hasMatch(name)) return TrackEnergy.high;
+    // Explicit slowed cuts stay chill/atmospheric; explicit club/remix/techno stay high
+    if (RegExp(r'\bslowed\b').hasMatch(fullLower)) return TrackEnergy.chill;
+    if (_explicitHighClubRe.hasMatch(titleLower)) return TrackEnergy.high;
+    if (_chillWordRe.hasMatch(titleLower)) return TrackEnergy.chill;
+    if (_highWordRe.hasMatch(titleLower)) return TrackEnergy.high;
     if (g.isNotEmpty) {
-      if (chillGenres.any(g.contains)) return TrackEnergy.chill;
+      // Check highGenres before chillGenres so hybrids like "Folk Metal" or "Jazz Funk" classify accurately
       if (highGenres.any(g.contains)) return TrackEnergy.high;
+      if (chillGenres.any(g.contains)) return TrackEnergy.chill;
     }
     return TrackEnergy.balanced;
   }
@@ -170,22 +218,23 @@ class DiscoveryService {
       final artistId = (data.first as Map)['id']?.toString();
       if (artistId == null || artistId.isEmpty) return const [];
 
+      final fetchLimit = limit < 6 ? 6 : limit;
       final relUri = Uri.https('api.deezer.com', '/artist/$artistId/related', {
-        'limit': '$limit',
+        'limit': '$fetchLimit',
       });
       final relRes = await httpClient
           .get(relUri, headers: {'User-Agent': ImportService.browserUserAgent})
           .timeout(const Duration(seconds: 5));
       if (relRes.statusCode != 200) return const [];
 
-      final related = parseDeezerRelatedArtists(relRes.body, limit: limit);
+      final related = parseDeezerRelatedArtists(relRes.body, limit: fetchLimit);
       if (related.isNotEmpty) {
         _relatedArtistsCache[cacheKey] = related;
         if (_relatedArtistsCache.length > 120) {
           _relatedArtistsCache.remove(_relatedArtistsCache.keys.first);
         }
       }
-      return related;
+      return related.take(limit).toList();
     } catch (_) {
       return const [];
     } finally {
@@ -265,9 +314,10 @@ class DiscoveryService {
     final httpClient = client ?? http.Client();
     try {
       // 1. Try Deezer Related Artist graph -> iTunes official songs
-      if (cleanSeed.isNotEmpty && cleanSeed.split(' ').length <= 4) {
+      final primarySeed = primaryArtistName(cleanSeed);
+      if (primarySeed.isNotEmpty && primarySeed.split(' ').length <= 4) {
         final related = await findRelatedArtists(
-          cleanSeed,
+          primarySeed,
           limit: 4,
           client: httpClient,
         );
@@ -300,6 +350,86 @@ class DiscoveryService {
         } catch (_) {}
       }
       return out.take(limit).toList();
+    } finally {
+      if (ownClient) httpClient.close();
+    }
+  }
+
+  /// Blends related artists across up to 3 distinct seed artists in parallel
+  /// so DJ discovery sets explore a rich musical neighborhood instead of a single seed.
+  static Future<List<String>> discoverMultiSeedTracks(
+    List<String> seedArtists, {
+    int limit = 12,
+    http.Client? client,
+  }) async {
+    final cleanSeeds = <String>[];
+    final seedKeys = <String>{};
+    for (final raw in seedArtists) {
+      final primary = primaryArtistName(raw);
+      if (primary.length >= 2 &&
+          primary.split(' ').length <= 4 &&
+          seedKeys.add(primary.toLowerCase())) {
+        cleanSeeds.add(primary);
+        if (cleanSeeds.length >= 3) break;
+      }
+    }
+    if (cleanSeeds.isEmpty) return const [];
+
+    final ownClient = client == null;
+    final httpClient = client ?? http.Client();
+    try {
+      final relatedLists = await Future.wait(
+        cleanSeeds.map(
+          (s) => findRelatedArtists(s, limit: 3, client: httpClient),
+        ),
+      );
+
+      // Interleave related artists across seeds and exclude seed artists themselves
+      final relatedPool = <String>[];
+      final seenRelated = <String>{...seedKeys};
+      for (int round = 0; round < 3 && relatedPool.length < 6; round++) {
+        for (final rel in relatedLists) {
+          if (round < rel.length) {
+            final name = rel[round];
+            if (seenRelated.add(name.toLowerCase())) {
+              relatedPool.add(name);
+              if (relatedPool.length >= 6) break;
+            }
+          }
+        }
+      }
+      if (relatedPool.isEmpty) {
+        return await discoverSimilarTracks(
+          '${cleanSeeds.first} similar songs',
+          limit: limit,
+          client: httpClient,
+        );
+      }
+
+      final batches = await Future.wait(
+        relatedPool.map(
+          (artist) =>
+              fetchTopSongsForArtist(artist, limit: 3, client: httpClient),
+        ),
+      );
+
+      final out = <String>[];
+      final seen = <String>{};
+      for (int round = 0; round < 3 && out.length < limit; round++) {
+        for (final batch in batches) {
+          if (round < batch.length) {
+            final item = batch[round];
+            final k = artCacheKeyForQuery(item);
+            if (k.isNotEmpty && seen.add(k)) {
+              out.add(item);
+              if (out.length >= limit) break;
+            }
+          }
+        }
+      }
+      return out;
+    } catch (_) {
+      return const [];
     } finally {
       if (ownClient) httpClient.close();
     }

@@ -338,7 +338,7 @@ class _HomeScreenState extends State<HomeScreen> {
                                 ? () => controller.playLikedAll()
                                 : null,
                           ),
-                          for (final pl in controller.playlists.take(4))
+                          for (final pl in controller.playlists.take(5))
                             _QuickAccessTile(
                               leading: PlaylistMosaic(
                                 name: pl,
@@ -423,7 +423,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                         ];
 
-                        final visible = cards.take(cols == 3 ? 6 : 4).toList();
+                        final visible = cards.take(6).toList();
                         final rows = <Widget>[];
                         for (int i = 0; i < visible.length; i += cols) {
                           final slice = visible.sublist(
@@ -909,7 +909,9 @@ class _MuseDjBanner extends StatelessWidget {
                             const SizedBox(height: 1),
                             Text(
                               isActive
-                                  ? djSet.commentary
+                                  ? (controller.currentDjTrackReason != null
+                                        ? '${controller.currentDjTrackReason} · ${djSet.commentary}'
+                                        : djSet.commentary)
                                   : controller.djPersona.bio,
                               maxLines: narrow ? 2 : 1,
                               overflow: TextOverflow.ellipsis,

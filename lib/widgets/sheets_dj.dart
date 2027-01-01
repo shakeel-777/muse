@@ -22,8 +22,31 @@ Future<void> triggerMuseDjWithFeedback(
   }
 }
 
-/// Interactive Muse DJ 2.0 Studio sheet: live DJ Face, persona picker,
-/// Ask-the-DJ prompt, steering buttons, discovery dial, BYOK AI settings, and set queue.
+/// Launches an endless Muse DJ session seeded directly from a user playlist.
+Future<void> triggerPlaylistDjWithFeedback(
+  BuildContext context,
+  MuseController controller,
+  String playlistName,
+) async {
+  final result = await controller.startDjFromPlaylist(playlistName);
+  if (!context.mounted) return;
+  if (result == null) {
+    showMuseSnackBar(
+      context,
+      'Add tracks to "$playlistName" first to seed Muse DJ.',
+      isError: true,
+    );
+  } else {
+    showMuseSnackBar(
+      context,
+      '${controller.djPersona.displayName} mixing from "$playlistName"',
+    );
+  }
+}
+
+/// Interactive Muse DJ 3.0 Studio sheet: live DJ Face, persona picker,
+/// locked-vibe & live energy steering, playlist seeding, Ask-the-DJ prompt,
+/// discovery dial, Taste Brain transparency, BYOK AI settings, and set queue.
 Future<void> showMuseDjSheet(
   BuildContext context,
   MuseController controller,
@@ -46,6 +69,7 @@ class _MuseDjStudioSheet extends StatefulWidget {
 
 class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
   final TextEditingController _promptCtrl = TextEditingController();
+  bool _tasteExpanded = false;
 
   @override
   void dispose() {
@@ -320,11 +344,42 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                                   },
                                 ),
                               ],
-                              if (isActive)
+                              if (isActive) ...[
+                                StudioPillButton(
+                                  icon: controller.djLockVibe
+                                      ? Icons.lock_outline_rounded
+                                      : Icons.autorenew_rounded,
+                                  label: controller.djLockVibe
+                                      ? 'Stay in vibe'
+                                      : 'Auto-rotate',
+                                  active: controller.djLockVibe,
+                                  activeColor: p.amberAccent,
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    controller.toggleDjLockVibe();
+                                  },
+                                ),
+                                StudioPillButton(
+                                  icon: Icons.playlist_add_rounded,
+                                  label: 'Save mix',
+                                  onTap: () async {
+                                    HapticFeedback.lightImpact();
+                                    final saved = await controller
+                                        .saveDjSetAsPlaylist();
+                                    if (!ctx.mounted) return;
+                                    if (saved != null) {
+                                      showMuseSnackBar(
+                                        ctx,
+                                        'Saved DJ mix to "$saved"',
+                                      );
+                                    }
+                                  },
+                                ),
                                 OutlinedButton(
                                   onPressed: controller.stopMuseDj,
                                   child: const Text('End DJ'),
                                 ),
+                              ],
                             ],
                           ),
                           if (feedbackMsg != null &&
@@ -388,8 +443,7 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                             textInputAction: TextInputAction.send,
                             onSubmitted: (v) => _submitPrompt(ctx, v),
                             decoration: const InputDecoration(
-                              hintText:
-                                  'e.g. rainy midnight drive, gym hype...',
+                              hintText: 'e.g. chess focus, rainy midnight, or playlist...',
                               isDense: true,
                             ),
                           ),
@@ -409,6 +463,7 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                       runSpacing: 6,
                       children: [
                         for (final quick in const [
+                          'Chess & focus',
                           'Chill down',
                           'Raise energy',
                           'Throwback',
@@ -475,6 +530,126 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                         ],
                       ),
                     ),
+                    const SizedBox(height: 14),
+
+                    // Live Energy Steer (0ms queue re-ranking + refill steering)
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: p.surfaceElevated.withValues(alpha: 0.60),
+                        borderRadius: BorderRadius.circular(MuseRadius.pane),
+                        border: Border.all(color: p.border),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  'Energy steer',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(ctx).textTheme.titleMedium,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Flexible(
+                                child: Text(
+                                  controller.djEnergyOverride == null
+                                      ? 'Auto arc'
+                                      : DiscoveryService.energyLabel(
+                                          controller.djEnergyOverride!,
+                                        ),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  textAlign: TextAlign.end,
+                                  style: TextStyle(
+                                    color: p.amberAccent,
+                                    fontSize: 12,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              StudioPillButton(
+                                label: 'Auto',
+                                active: controller.djEnergyOverride == null,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 5,
+                                ),
+                                onTap: () {
+                                  HapticFeedback.selectionClick();
+                                  controller.setDjEnergyOverride(null);
+                                },
+                              ),
+                              for (final level in TrackEnergy.values)
+                                StudioPillButton(
+                                  label: DiscoveryService.energyLabel(level),
+                                  active: controller.djEnergyOverride == level,
+                                  activeColor: level == TrackEnergy.chill
+                                      ? p.tealOffline
+                                      : (level == TrackEnergy.high
+                                            ? p.coralLiked
+                                            : p.amberAccent),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 5,
+                                  ),
+                                  onTap: () {
+                                    HapticFeedback.selectionClick();
+                                    controller.setDjEnergyOverride(level);
+                                  },
+                                ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (controller.playlists.isNotEmpty) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        'Seed from a playlist',
+                        style: Theme.of(ctx).textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 8),
+                      SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (
+                              int i = 0;
+                              i < controller.playlists.length;
+                              i++
+                            ) ...[
+                              if (i > 0) const SizedBox(width: 8),
+                              StudioPillButton(
+                                icon: Icons.queue_music_rounded,
+                                label: controller.playlists[i],
+                                active:
+                                    isActive &&
+                                    controller.djSeedPlaylist ==
+                                        controller.playlists[i],
+                                onTap: loading
+                                    ? null
+                                    : () => triggerPlaylistDjWithFeedback(
+                                        ctx,
+                                        controller,
+                                        controller.playlists[i],
+                                      ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ],
                     const SizedBox(height: 16),
                     Text(
                       'Choose a vibe',
@@ -548,6 +723,9 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                           controller: controller,
                           entry: liveDjQueue[i],
                           index: i + 1,
+                          curatorNote: controller.djReasonForTrack(
+                            liveDjQueue[i],
+                          ),
                           onTap: () {
                             if (usingLiveQueue) {
                               if (i == 0) {
@@ -566,12 +744,206 @@ class _MuseDjStudioSheetState extends State<_MuseDjStudioSheet> {
                           },
                         ),
                     ],
+                    const SizedBox(height: 18),
+                    _TasteBrainCard(
+                      controller: controller,
+                      expanded: _tasteExpanded,
+                      onToggle: () =>
+                          setState(() => _tasteExpanded = !_tasteExpanded),
+                    ),
                   ],
                 ),
               ),
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+class _TasteBrainCard extends StatelessWidget {
+  final MuseController controller;
+  final bool expanded;
+  final VoidCallback onToggle;
+
+  const _TasteBrainCard({
+    required this.controller,
+    required this.expanded,
+    required this.onToggle,
+  });
+
+  String _titleCase(String raw) {
+    return raw
+        .split(' ')
+        .where((w) => w.isNotEmpty)
+        .map((w) => '${w[0].toUpperCase()}${w.substring(1)}')
+        .join(' ');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.muse;
+    final taste = controller.tasteProfile;
+    final topArtists = taste.topLearnedArtists(limit: 5);
+    final topGenres = taste.topLearnedGenres(limit: 4);
+    final period = TasteProfile.periodKeyForHour(DateTime.now().hour);
+    final periodArtist = taste.topArtistForPeriod(period);
+    final totalSignals = taste.totalCompletions + taste.totalQuickSkips;
+    final finishPct = (taste.completionRate * 100).round();
+    final dislikedCount = taste.dislikedCount;
+
+    return Container(
+      decoration: BoxDecoration(
+        color: p.surfaceElevated.withValues(alpha: 0.52),
+        borderRadius: BorderRadius.circular(MuseRadius.pane),
+        border: Border.all(color: p.border),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          InkWell(
+            onTap: onToggle,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.psychology_alt_outlined,
+                    size: 18,
+                    color: p.tealOffline,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Taste memory · on-device',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                        Text(
+                          totalSignals > 0
+                              ? '$totalSignals signals · $finishPct% finished'
+                              : 'Learns privately as you listen, skip, or steer',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ],
+                    ),
+                  ),
+                  Icon(
+                    expanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    color: p.inkMuted,
+                    size: 20,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (expanded) ...[
+            Divider(height: 1, color: p.border),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (topArtists.isNotEmpty) ...[
+                    Text(
+                      'Strongest artist affinities',
+                      style: Theme.of(context).textTheme.labelSmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final a in topArtists)
+                          StudioPillButton(
+                            label: _titleCase(a.artist),
+                            active: true,
+                            activeColor: p.amberAccent,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  if (topGenres.isNotEmpty) ...[
+                    Text(
+                      'Learned genres',
+                      style: Theme.of(context).textTheme.labelSmall,
+                    ),
+                    const SizedBox(height: 6),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      children: [
+                        for (final g in topGenres)
+                          StudioPillButton(
+                            label: _titleCase(g.genre),
+                            active: true,
+                            activeColor: p.tealOffline,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 9,
+                              vertical: 4,
+                            ),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                  ],
+                  if (periodArtist != null) ...[
+                    Text(
+                      'Habit on ${TasteProfile.periodDisplayName(period)}: ${_titleCase(periodArtist)}',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  if (topArtists.isEmpty &&
+                      topGenres.isEmpty &&
+                      periodArtist == null)
+                    Text(
+                      'Finish a few songs or tap More / Less to build your private local taste graph.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  if (dislikedCount > 0) ...[
+                    const SizedBox(height: 8),
+                    StudioPillButton(
+                      icon: Icons.restart_alt_rounded,
+                      label: 'Reset $dislikedCount skipped or disliked',
+                      active: true,
+                      activeColor: p.coralLiked,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 6,
+                      ),
+                      onTap: () async {
+                        final cleared = await controller
+                            .clearDjDislikedTracks();
+                        if (context.mounted && cleared > 0) {
+                          showMuseSnackBar(
+                            context,
+                            'Cleared $cleared skipped or disliked entries.',
+                          );
+                        }
+                      },
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }

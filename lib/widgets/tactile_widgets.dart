@@ -1633,6 +1633,7 @@ class TrackListRow extends StatefulWidget {
   final bool showAlbumColumn;
   final bool showMoreMenu;
   final String? sourceLabelOverride;
+  final String? curatorNote;
 
   const TrackListRow({
     super.key,
@@ -1646,6 +1647,7 @@ class TrackListRow extends StatefulWidget {
     this.showAlbumColumn = false,
     this.showMoreMenu = true,
     this.sourceLabelOverride,
+    this.curatorNote,
   });
 
   @override
@@ -1695,6 +1697,10 @@ class _TrackListRowState extends State<TrackListRow> {
         const PopupMenuItem(value: 'playlist', child: Text('Add to playlist')),
         if (hasArtistTracks)
           PopupMenuItem(value: 'artist', child: Text('Go to $primaryArtist')),
+        const PopupMenuItem(
+          value: 'dj',
+          child: Text('Start Muse DJ from track'),
+        ),
         const PopupMenuItem(value: 'radio', child: Text('Start similar radio')),
         const PopupMenuItem(value: 'copy', child: Text('Copy track name')),
         if (widget.onDelete != null)
@@ -1729,6 +1735,17 @@ class _TrackListRowState extends State<TrackListRow> {
         showAddToPlaylistSheet(hostCtx, c, entry);
       case 'artist':
         openArtistMixIfAvailable(hostCtx, c, primaryArtist);
+      case 'dj':
+        final djSet = await c.startDjFromTrack(entry);
+        if (hostCtx.mounted) {
+          showMuseSnackBar(
+            hostCtx,
+            djSet != null
+                ? '${c.djPersona.displayName} started "${djSet.title}"'
+                : 'Add more songs or connect online to start track DJ.',
+            isError: djSet == null,
+          );
+        }
       case 'radio':
         showRadioSheet(hostCtx, c, display);
       case 'copy':
@@ -1875,6 +1892,22 @@ class _TrackListRowState extends State<TrackListRow> {
                             ),
                           ],
                         ),
+                        if (widget.curatorNote != null &&
+                            widget.curatorNote!.isNotEmpty) ...[
+                          const SizedBox(height: 2),
+                          Text(
+                            widget.curatorNote!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: p.amberAccent.withValues(
+                                alpha: p.isDark ? 0.88 : 0.92,
+                              ),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),

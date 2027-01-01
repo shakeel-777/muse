@@ -430,6 +430,26 @@ class _PlaylistDetailScreenState extends State<PlaylistDetailScreen> {
                                             );
                                           },
                                   ),
+                                  StudioPillButton(
+                                    icon: Icons.auto_awesome_rounded,
+                                    label:
+                                        c.djLoading &&
+                                            c.djPendingSeedPlaylist ==
+                                                widget.playlistName
+                                        ? 'Mixing...'
+                                        : 'DJ Mix',
+                                    active:
+                                        c.isDjActive &&
+                                        c.djSeedPlaylist == widget.playlistName,
+                                    activeColor: p.amberAccent,
+                                    onTap: c.djLoading
+                                        ? null
+                                        : () => triggerPlaylistDjWithFeedback(
+                                            context,
+                                            c,
+                                            widget.playlistName,
+                                          ),
+                                  ),
                                   if (sourceUrl != null)
                                     StudioPillButton(
                                       icon: Icons.sync_rounded,

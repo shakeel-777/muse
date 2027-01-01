@@ -406,11 +406,8 @@ extension MuseControllerPlayback on MuseController {
     Duration? initialPosition,
   }) async {
     _lastPosTick = null;
-    if (!preserveDj && _djActive) {
-      _djActive = false;
-      _djRefilling = false;
-      _currentDjSet = null;
-      _djSetBoundaries.clear();
+    if (!preserveDj && (_djActive || _djLoading)) {
+      _clearDjSessionState();
     }
     if (queue != null) {
       _localQueue = List<String>.from(queue);
@@ -1080,11 +1077,8 @@ extension MuseControllerPlayback on MuseController {
     _pendingSeekTarget = null;
     _seekGuardUntil = null;
     _lastPosTick = null;
-    if (_djActive) {
-      _djActive = false;
-      _djRefilling = false;
-      _currentDjSet = null;
-      _djSetBoundaries.clear();
+    if (_djActive || _djLoading) {
+      _clearDjSessionState();
     }
     _crossfadeActive = false;
     _loopStart = null;

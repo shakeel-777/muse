@@ -430,11 +430,28 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
                                 const SizedBox(height: 22),
                                 _buildTrackHeaderRow(context, c, rawTitle),
                                 if (c.hasTrack &&
-                                    c.streamHealthLabel.isNotEmpty) ...[
+                                    (c.streamHealthLabel.isNotEmpty ||
+                                        c.currentDjTrackReason != null)) ...[
                                   const SizedBox(height: 8),
                                   Align(
                                     alignment: Alignment.centerLeft,
-                                    child: StudioSignalBadge(controller: c),
+                                    child: Wrap(
+                                      spacing: 6,
+                                      runSpacing: 6,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        if (c.streamHealthLabel.isNotEmpty)
+                                          StudioSignalBadge(controller: c),
+                                        if (c.isDjActive &&
+                                            c.currentDjTrackReason != null)
+                                          _DjCuratorReasonPill(
+                                            reason: c.currentDjTrackReason!,
+                                            onTap: () =>
+                                                showMuseDjSheet(context, c),
+                                          ),
+                                      ],
+                                    ),
                                   ),
                                 ],
                                 const SizedBox(height: 14),
@@ -763,11 +780,27 @@ class _NowPlayingScreenState extends State<NowPlayingScreen> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 _buildTrackHeaderRow(context, c, rawTitle),
-                if (c.hasTrack && c.streamHealthLabel.isNotEmpty) ...[
+                if (c.hasTrack &&
+                    (c.streamHealthLabel.isNotEmpty ||
+                        c.currentDjTrackReason != null)) ...[
                   const SizedBox(height: 6),
                   Align(
                     alignment: Alignment.centerLeft,
-                    child: StudioSignalBadge(controller: c, compact: true),
+                    child: Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (c.streamHealthLabel.isNotEmpty)
+                          StudioSignalBadge(controller: c, compact: true),
+                        if (c.isDjActive && c.currentDjTrackReason != null)
+                          _DjCuratorReasonPill(
+                            reason: c.currentDjTrackReason!,
+                            compact: true,
+                            onTap: () => showMuseDjSheet(context, c),
+                          ),
+                      ],
+                    ),
                   ),
                 ],
                 const SizedBox(height: 8),
@@ -1291,6 +1324,67 @@ class _StageTabPill extends StatelessWidget {
             color: selected ? p.inkOnAccent : p.inkMuted,
             fontWeight: FontWeight.w700,
             fontSize: compact ? 12.5 : 13,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DjCuratorReasonPill extends StatelessWidget {
+  final String reason;
+  final bool compact;
+  final VoidCallback onTap;
+
+  const _DjCuratorReasonPill({
+    required this.reason,
+    required this.onTap,
+    this.compact = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final p = context.muse;
+    return ScaleOnPress(
+      onTap: onTap,
+      semanticLabel: 'Muse DJ pick reason: $reason',
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: compact ? 220 : 280),
+        child: Container(
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 8 : 10,
+            vertical: compact ? 3 : 4,
+          ),
+          decoration: BoxDecoration(
+            color: p.amberAccent.withValues(alpha: p.isDark ? 0.16 : 0.12),
+            borderRadius: BorderRadius.circular(999),
+            border: Border.all(
+              color: p.amberAccent.withValues(alpha: 0.34),
+              width: 0.8,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.auto_awesome_rounded,
+                size: compact ? 11.5 : 12.5,
+                color: p.amberAccent,
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  reason,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: p.amberAccent,
+                    fontSize: compact ? 10.5 : 11.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),

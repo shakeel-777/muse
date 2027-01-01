@@ -183,7 +183,7 @@ class MuseController extends ChangeNotifier {
   ThemeMode _themeMode = ThemeMode.dark;
   LibrarySort _librarySort = LibrarySort.recent;
 
-  // Muse DJ 2.0 state
+  // Muse DJ 3.0 state
   bool _djActive = false;
   bool _djLoading = false;
   bool _djRefilling = false;
@@ -195,6 +195,14 @@ class MuseController extends ChangeNotifier {
   int _djSetNumber = 0;
   int _djQueuedSetNumber = 0;
   int _djRequestId = 0;
+  bool _djLockVibe = false;
+  DjVibe? _djLockedVibe;
+  String? _djActivePrompt;
+  String? _djSeedPlaylist;
+  String? _djPendingSeedPlaylist;
+  String? _djSeedTrack;
+  TrackEnergy? _djEnergyOverride;
+  final Map<String, String> _djTrackReasons = {};
   final List<DjVibe> _recentDjVibes = [];
   final Set<String> _recentDjTrackKeys = {};
   final List<({int queueStartIndex, int setNumber, DjSet set})>
@@ -524,11 +532,58 @@ class MuseController extends ChangeNotifier {
   TasteProfile get tasteProfile => _tasteProfile;
   DjSet? get currentDjSet => _currentDjSet;
   int get djSetNumber => _djSetNumber;
+  bool get djLockVibe => _djLockVibe;
+  DjVibe? get djLockedVibe => _djLockedVibe;
+  String? get djActivePrompt => _djActivePrompt;
+  String? get djSeedPlaylist => _djSeedPlaylist;
+  String? get djPendingSeedPlaylist => _djPendingSeedPlaylist;
+  String? get djSeedTrack => _djSeedTrack;
+  TrackEnergy? get djEnergyOverride => _djEnergyOverride;
   String? get djFeedbackBanner => _djFeedbackBanner;
+  String? djReasonForTrack(String? entry) {
+    if (!_djActive || entry == null || entry.isEmpty) return null;
+    final key = _normalizeKey(entry);
+    if (key.isEmpty) return null;
+    return _djTrackReasons[key] ?? _currentDjSet?.reasonFor(entry);
+  }
+
+  String? get currentDjTrackReason {
+    if (!_djActive) return null;
+    if (_localQueueIndex >= 0 && _localQueueIndex < _localQueue.length) {
+      final fromQueue = djReasonForTrack(_localQueue[_localQueueIndex]);
+      if (fromQueue != null) return fromQueue;
+    }
+    final likeKey = likeKeyForCurrent();
+    if (likeKey.isNotEmpty) {
+      final fromLike = djReasonForTrack(likeKey);
+      if (fromLike != null) return fromLike;
+    }
+    return djReasonForTrack(_nowPlayingPath ?? _nowPlayingTitle);
+  }
+
   bool? get currentDjFeedback {
     final key = _normalizeKey(likeKeyForCurrent());
     if (key.isEmpty) return null;
     return _djFeedbackByTrack[key];
+  }
+
+  void _clearDjSessionState() {
+    _djRequestId++;
+    _djActive = false;
+    _djLoading = false;
+    _djRefilling = false;
+    _currentDjSet = null;
+    _djSetBoundaries.clear();
+    _djLockVibe = false;
+    _djLockedVibe = null;
+    _djActivePrompt = null;
+    _djSeedPlaylist = null;
+    _djPendingSeedPlaylist = null;
+    _djSeedTrack = null;
+    _djEnergyOverride = null;
+    _djTrackReasons.clear();
+    _djFeedbackBanner = null;
+    _djFeedbackBannerTimer?.cancel();
   }
 
   double get volume => _isMuted ? 0.0 : _volume;
@@ -2510,8 +2565,7 @@ class MuseController extends ChangeNotifier {
       _plannedShuffleLocalNext = null;
       _plannedShuffleStreamNext = null;
       _needsResumeLoad = false;
-      _djActive = false;
-      _currentDjSet = null;
+      _clearDjSessionState();
       _localQueueIndex = -1;
       _loopStart = null;
       _loopEnd = null;

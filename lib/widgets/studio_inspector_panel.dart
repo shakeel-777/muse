@@ -210,6 +210,19 @@ class _StudioInspectorPanelState extends State<StudioInspectorPanel> {
                   style: Theme.of(context).textTheme.bodySmall
                       ?.copyWith(fontSize: 11.5),
                 ),
+                if (c.currentDjTrackReason != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    c.currentDjTrackReason!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: p.amberAccent,
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
